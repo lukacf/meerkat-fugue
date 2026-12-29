@@ -4,7 +4,6 @@ pub mod config;
 pub mod discovery;
 pub mod formation_review;
 mod formation_session;
-mod handoff;
 pub mod http;
 pub mod notifications;
 pub mod repository_tools;

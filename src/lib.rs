@@ -2,6 +2,7 @@ pub mod agent;
 pub mod backend;
 pub mod browser_access;
 pub mod build_identity;
+pub mod colony;
 pub mod config;
 pub mod console;
 pub mod control_plane;

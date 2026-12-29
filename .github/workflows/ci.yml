@@ -53,7 +53,7 @@ jobs:
   rust:
     name: Rust
     runs-on: ubuntu-24.04
-    # Cold 0.9.14 check and test compilation consume about 80 minutes before
+    # Cold check and test compilation can take over an hour before
     # runtime trials and Clippy. Keep time for every check and evidence upload.
     timeout-minutes: 180
     steps:

@@ -81,9 +81,10 @@ pub async fn prepare(
         .clone()
         .into_workflow_definition(&workflow_path)?;
     let config = crate::config::ServiceConfig::from_definition(workflow_path, &definition)?;
-    crate::tracker_binding::validate(
-        &crate::meta_runtime::meta_runtime_state_path(&config.meerkat),
-        &config.tracker_context_id(),
+    let state = crate::meta_runtime::meta_runtime_state_path(&config.meerkat);
+    crate::tracker_binding::validate(&state, &config.tracker_context_id())?;
+    crate::colony::preflight(&state).await.context(
+        "Fugue cannot open this repository's saved Meerkat state. Preserve it with the original binary and use a fresh workspace for the native colony.",
     )?;
     if matches!(
         connections.tracker,
@@ -440,7 +441,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn tracker_binding_setup_refuses_before_contacting_replacement_tracker() {
+    async fn setup_checks_tracker_binding_and_colony_state_before_contacting_tracker() {
         use super::super::connections::{
             GitHubConnection, GitHubCredential, ModelConnection, ModelCredential, ModelProvider,
             TrackerConnection,
@@ -463,14 +464,18 @@ mod tests {
                 r#"{"kind":"jira","site":"https://first.example.com","email":"fixture@example.com","api_token":"fixture-token"}"#,
             ).unwrap()),
         };
-        let rendered = setup
-            .render(&connections, root, 8788, Path::new("/opt/fugue/bin"))
-            .unwrap();
-        let path = root.join("fugue.yaml");
-        let definition = rendered.workflow.into_workflow_definition(&path).unwrap();
-        let config = crate::config::ServiceConfig::from_definition(path, &definition).unwrap();
-        let state = crate::meta_runtime::meta_runtime_state_path(&config.meerkat);
-        crate::tracker_binding::bind(&state, &config.tracker_context_id()).unwrap();
+        let bind_tracker = |root: &Path, connections: &Connections| {
+            let rendered = setup
+                .render(connections, root, 8788, Path::new("/opt/fugue/bin"))
+                .unwrap();
+            let path = root.join("fugue.yaml");
+            let definition = rendered.workflow.into_workflow_definition(&path).unwrap();
+            let config = crate::config::ServiceConfig::from_definition(path, &definition).unwrap();
+            let state = crate::meta_runtime::meta_runtime_state_path(&config.meerkat);
+            crate::tracker_binding::bind(&state, &config.tracker_context_id()).unwrap();
+            (state, rendered.checkout)
+        };
+        let (_, checkout) = bind_tracker(root, &connections);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         if let Some(TrackerConnection::Jira { site, .. }) = &mut connections.tracker {
@@ -494,7 +499,31 @@ mod tests {
         );
         assert!(!root.join("workspace.json").exists());
         assert!(!root.join("generations").exists());
-        assert!(!rendered.checkout.exists());
+        assert!(!checkout.exists());
+
+        // Even a matching tracker cannot authorize replacing an unreadable colony.
+        let retained = tempfile::tempdir().unwrap();
+        let root = retained.path();
+        let (state, checkout) = bind_tracker(root, &connections);
+        let path = state.join("mob.sqlite3");
+        std::fs::write(&path, b"unreadable retained state").unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            prepare(root, &setup, &connections, 8788),
+        )
+        .await
+        .unwrap()
+        .err()
+        .expect("setup must preserve unreadable state");
+        assert!(error.to_string().contains("saved Meerkat state"));
+        assert!(!error.to_string().contains(root.to_str().unwrap()));
+        assert_eq!(std::fs::read(path).unwrap(), b"unreadable retained state");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(!root.join("workspace.json").exists());
+        assert!(!checkout.exists());
     }
 
     #[test]

@@ -1,10 +1,7 @@
 {
-  "upstream_version": "0.9.14",
-  "upstream_commit": "abdabeb8e97805385e71d66da7e78136c4b0e68c",
+  "upstream_version": "0.9.37",
   "repository": "https://github.com/lukacf/meerkat",
-  "revision": "02cd5628fbd2a681292f3d3ec5b62bdac605642b",
-  "patch": "native-flow-run-observers",
-  "patch_origin": "a3db0ef2bc6d4787878b5e6a7e0057323eb42d80",
-  "mob_schema": 13,
-  "meta_version": "0.9.14"
+  "revision": "9edc9f0f942dc95961299896521aa0c0238d87bb",
+  "mob_schema": 12,
+  "meta_version": "0.9.37"
 }

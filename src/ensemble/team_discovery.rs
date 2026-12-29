@@ -50,7 +50,7 @@ planner/coder/reviewer roles or programming languages. Avoid redundant charters.
 Walk through a feature change and a failure/deployment scenario to check coverage;
 include delivery/reliability/operations expertise only where evidence warrants it.
 A separate representative already coordinates this team and cross-repository peers;
-do not propose another representative. Specialists plan, implement or review work
+reserve the IDs representative and kapellmeister. Specialists plan, implement or review work
 within their domains, collaborating with each other as needed.
 Read at least one relevant source file for EVERY proposed ownership scope.
 Give each specialist a stable kebab-case id, short human label, concrete focus,

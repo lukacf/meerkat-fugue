@@ -92,16 +92,18 @@ operator has access to the instance's repositories and controls. Keep deployment
 configuration, credentials, databases and transcripts outside this public repo.
 See [SECURITY.md](SECURITY.md).
 
-Fugue 0.1.1 uses Meerkat 0.9.14 with its native flow observer patch and the
-released Meta 0.9.14 crate. The
-[dependency declarations](Cargo.toml) and [lockfile](Cargo.lock) pin the complete
-native dependency graph. Bundles also include rkat 0.9.14, verified against its
-[release checksums](scripts/distribution/rkat.json).
-The first release targets fresh installations and still requires crash-recovery
-and hosted acceptance. Legacy migration is a separate, unqualified upgrade path;
-it is not a prerequisite for a fresh installation. Follow the
-[native storage upgrade guide](docs/upgrading-0.9.4.mdx) and
-[operations guide](docs/operations.mdx) for census, backup and complete rollback.
+Fugue embeds Meerkat Core and Meta 0.9.37 and bundles the matching rkat CLI.
+The [lockfile](Cargo.lock) and [release checksums](scripts/distribution/rkat.json)
+pin the runtime and CLI. Each repository is a native mob in the colony. Meta
+owns durable identities, session recovery, peer routing and memory. Members
+use WorkGraph orders to assign work and record outcomes.
+
+**Upgrading from the custom 0.9.14 build requires separate state.** The stock
+runtime cannot read the custom schema 13 or resume outstanding observer work.
+Keep the original binary and its complete state together. Use a fresh private
+state directory for this build and a separate checkout for testing.
+See [the storage notes](scripts/distribution/README.md#native-runtime-compatibility).
+Hosted acceptance and migration of old stores remain unqualified.
 
 ## Documentation
 

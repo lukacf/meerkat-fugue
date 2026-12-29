@@ -251,7 +251,7 @@ mob_templates:
     });
     handle
         .ensure_member(
-            meerkat_mob::SpawnMemberSpec::new("ticket_reviewer", identity.clone())
+            meerkat_mob::SpawnMemberSpec::host_root("ticket_reviewer", identity.clone())
                 .with_runtime_mode(MobRuntimeMode::TurnDriven)
                 .with_context(context.clone()),
         )

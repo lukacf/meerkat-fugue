@@ -1,10 +1,10 @@
 {
-  "version": "0.9.14",
+  "version": "0.9.37",
   "repository": "lukacf/meerkat",
   "assets": {
-    "rkat-0.9.14-aarch64-apple-darwin.tar.gz": "24f43d4647c863101414ed520b957c9ee8d1fe5dbf4055cd5a9a725add3ed884",
-    "rkat-0.9.14-aarch64-unknown-linux-gnu.tar.gz": "785d1b8663173bb6a2a84acc9d293497ddb0e2e5ca333335ea3d5c6dc833c33a",
-    "rkat-0.9.14-x86_64-apple-darwin.tar.gz": "638b20f7b462ba0cca04986ed76652d404ed51bf4de09b339c682680468d3beb",
-    "rkat-0.9.14-x86_64-unknown-linux-gnu.tar.gz": "1ced4cac9590fc987378a616b2697db2535c4eed469ea5bd5616ba78d980abb0"
+    "rkat-0.9.37-aarch64-apple-darwin.tar.gz": "2e87d96a569396dbc4bdec51583b716db8b0268fa6cfc00082aeb6cfcb2fd8b9",
+    "rkat-0.9.37-aarch64-unknown-linux-gnu.tar.gz": "d531641c5b43bb0e6ba760036f3a5266b39a60a2ffdb173f657012c86f0d5965",
+    "rkat-0.9.37-x86_64-apple-darwin.tar.gz": "ca6259855cc352a7ee3501bca3c05ffccf5139ae5fae9895f3f5f77251a63e92",
+    "rkat-0.9.37-x86_64-unknown-linux-gnu.tar.gz": "d501a1bde5e9b084e17845d9833e1e40e49fd50637ac81d263f0175d5563dcc6"
   }
 }

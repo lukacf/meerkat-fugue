@@ -1,37 +1,28 @@
 //! Browser device authorization through Meerkat's native host-auth service.
 //! Only the user-facing code is projected to the authenticated setup UI.
-use super::{HostConnections, LoginStatus};
+use super::LoginStatus;
 use anyhow::{Context, Result, bail};
 use meerkat_core::{
-    AuthConstraints, AuthProfileConfig, BackendProfileConfig, BindingId, Config, ConfigDelta,
-    CredentialAccountId, CredentialSourceSpec, FileConfigStore, OAuthProviderIdentity,
-    ProviderBindingConfig, RealmConfigSection, RealmId,
+    AuthConstraints, AuthProfileConfig, BackendProfileConfig, BindingId, Config,
+    CredentialAccountId, CredentialSourceSpec, OAuthProviderIdentity, ProviderBindingConfig,
+    RealmConfigSection, RealmId,
 };
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
 static SIGN_IN: Mutex<()> = Mutex::const_new(());
 
 async fn configure(path: &Path) -> Result<Config> {
-    let store = Arc::new(FileConfigStore::new(
-        path.to_path_buf(),
-        meerkat_models::canonical(),
-    ));
-    let runtime = meerkat_core::ConfigRuntime::new(
-        store,
-        path.parent()
-            .context("Config document has no parent")?
-            .join("config_state.json"),
-    );
-    let guard = meerkat_core::AdmissionGuard::try_acquire(runtime.admission_fences())?;
-    let snapshot = runtime.get().await?;
-    let config = snapshot.config;
-    let existing = config.realm.get("global");
+    super::update_global_routes(path, missing_routes).await
+}
+
+fn missing_routes(existing: Option<&RealmConfigSection>) -> Result<RealmConfigSection> {
     if existing.is_some_and(|section| section.copilot.is_some()) {
         bail!("An operator-configured Copilot account already exists");
     }
     let mut section = RealmConfigSection::default();
-    let account = CredentialAccountId::parse("github_copilot")?;
+    let account =
+        CredentialAccountId::parse(meerkat_copilot::GITHUB_COPILOT_CREDENTIAL_ACCOUNT_ID)?;
     for route in meerkat_copilot::CopilotProviderRoute::ALL {
         let id = route.binding_id();
         let backend = BackendProfileConfig {
@@ -82,21 +73,10 @@ async fn configure(path: &Path) -> Result<Config> {
             section.binding.insert(id.into(), binding);
         }
     }
-    let patch = HostConnections {
-        realm: BTreeMap::from([("global".into(), section)]),
-    };
-    Ok(runtime
-        .patch_under(
-            &guard,
-            ConfigDelta(serde_json::to_value(patch)?),
-            Some(snapshot.generation),
-        )
-        .await?
-        .config)
+    Ok(section)
 }
 
 pub(super) async fn login(
-    directory: &Path,
     status: &Arc<Mutex<LoginStatus>>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
@@ -108,26 +88,15 @@ pub(super) async fn login(
         Config::global_config_path().context("Cannot locate native account configuration")?;
     let config = configure(&path).await?;
     let persistence = TokenStoreBackend::default_auto()?.open_with_refresh_authority()?;
-    let factory = meerkat::AgentFactory::new(directory.join("auth-sessions"))
-        .context_root(directory)
-        .with_provider_auth_persistence(persistence.clone())
-        .builtins(false)
-        .shell(false)
-        .comms(false)
-        .mob(false)
-        .memory(false)
-        .schedule(false)
-        .workgraph(false);
-    let runtime = meerkat::build_ephemeral_service(factory, config.clone(), 1);
-    let machine = runtime
-        .canonical_runtime_adapter()
-        .context("Native auth runtime unavailable")?;
+    // As in rkat auth login, the device flow only needs the native auth
+    // authority. It never opens an agent session or a repository runtime.
+    let machine = meerkat_runtime::MeerkatMachine::ephemeral();
     let auth =
         meerkat::HostAuthService::new(persistence, machine.provider_auth_runtime_authority());
     let target = meerkat::HostAuthTarget {
         provider: OAuthProviderIdentity::GitHubCopilot,
         realm_id: RealmId::global(),
-        binding_id: BindingId::parse("copilot_openai")?,
+        binding_id: BindingId::parse(meerkat_copilot::CopilotProviderRoute::OpenAi.binding_id())?,
         profile_id: None,
     };
     let device = tokio::time::timeout(Duration::from_secs(30), auth.device_start(&config, &target))
@@ -188,7 +157,7 @@ mod tests {
 
     #[tokio::test]
     async fn configuration_refuses_other_writer_fence_without_modifying_document() {
-        use meerkat_core::ConfigStore;
+        use meerkat_core::{ConfigStore, FileConfigStore};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         configure(&path).await.unwrap();
@@ -197,6 +166,11 @@ mod tests {
         let fence = store.admission_fence().unwrap();
         let guard = meerkat_core::AdmissionGuard::try_acquire(vec![fence]).unwrap();
         assert!(configure(&path).await.is_err());
+        assert!(
+            super::super::ensure_api_key_binding(&path, super::super::ModelProvider::Openai)
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         drop(guard);
         configure(&path).await.unwrap();

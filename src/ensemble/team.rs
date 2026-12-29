@@ -50,6 +50,7 @@ impl TryFrom<String> for MemberId {
         if matches!(
             value.as_str(),
             REPRESENTATIVE
+                | crate::meta_runtime::KAPELLMEISTER
                 | "ingress"
                 | "thread"
                 | "thread-agent"
@@ -548,6 +549,7 @@ mod tests {
         assert!(team.validate(repo.path()).is_err());
         for id in [
             "representative",
+            "kapellmeister",
             "system",
             "bad--slug",
             "UPPER",

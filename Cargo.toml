@@ -2,7 +2,7 @@
 name = "meerkat-fugue"
 version = "0.1.1"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.97"
 default-run = "meerkat-fugue"
 license = "MIT OR Apache-2.0"
 description = "Meerkat-powered issue automation and persistent repository teams."
@@ -21,21 +21,21 @@ chrono = { version = "0.4", features = ["clock", "serde"] }
 clap = { version = "4.5", features = ["derive"] }
 futures = "0.3"
 indexmap = { version = "2", features = ["serde"] }
-meerkat-copilot = "=0.9.14"
-meerkat-providers = { version = "=0.9.14", default-features = false }
-meerkat-contracts = "=0.9.14"
-meerkat-core = "=0.9.14"
-meerkat-models = "=0.9.14"
-meerkat-mob = "=0.9.14"
-meerkat-meta = "=0.9.14"
-meerkat-runtime = "=0.9.14"
-meerkat-tools = "=0.9.14"
-meerkat = { version = "=0.9.14", features = ["workgraph"] }
+meerkat-copilot = "=0.9.37"
+meerkat-providers = { version = "=0.9.37", default-features = false }
+meerkat-contracts = "=0.9.37"
+meerkat-core = "=0.9.37"
+meerkat-models = "=0.9.37"
+meerkat-mob = "=0.9.37"
+meerkat-meta = "=0.9.37"
+meerkat-runtime = "=0.9.37"
+meerkat-tools = "=0.9.37"
+meerkat = { version = "=0.9.37", features = ["workgraph"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 schemars = "1.2.1"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 serde_yaml = "0.9"
 sha2 = "0.10"
 subtle = "2.6"
@@ -55,8 +55,8 @@ nix = { version = "0.29", features = ["signal", "process"] }
 
 [dev-dependencies]
 jsonschema = { version = "0.26.2", default-features = false }
-meerkat-llm-core = "=0.9.14"
-meerkat-providers = { version = "=0.9.14", default-features = false }
+meerkat-llm-core = "=0.9.37"
+meerkat-providers = { version = "=0.9.37", default-features = false }
 
 # Keep the large generated platform crates inexpensive to link in the offline suite.
 [profile.test]
@@ -82,44 +82,3 @@ opt-level = 0
 
 [profile.release.package.meerkat-live]
 opt-level = 0
-
-# Custom 0.9.14 native observer carry. Meta stays on its published 0.9.14 crate.
-# Keep every Core crate, including transitive ones, at this exact revision.
-[patch.crates-io]
-meerkat = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-anthropic = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-auth-core = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-authorization = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-authorization-contracts = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-capabilities = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-client = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-comms = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-contracts = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-copilot = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-core = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-gemini = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-hooks = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-jobs = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-live = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-llm-core = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-machine-derive = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-machine-dsl = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-machine-dsl-core = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-machine-kernels = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-machine-schema = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-mcp = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-memory = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-mob = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-mob-mcp = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-models = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-openai = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-providers = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-runtime = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-sandbox = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-schedule = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-session = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-skills = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-sqlite = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-store = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-tools = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }
-meerkat-workgraph = { git = "https://github.com/lukacf/meerkat", rev = "02cd5628fbd2a681292f3d3ec5b62bdac605642b" }

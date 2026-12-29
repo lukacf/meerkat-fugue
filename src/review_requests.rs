@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::native_review::{ReviewCandidate, ReviewIntent, ReviewProofError};
+use crate::review_admission::ReviewCaller;
 use crate::tools::IdempotencyKey;
 
 #[derive(Debug, Clone)]
@@ -25,6 +26,10 @@ pub(crate) struct ReviewRequestDraft {
 struct RequestRecord {
     intent: ReviewIntent,
     supersedes: Option<String>,
+    // Address of the dispatch that reserved the request. Kept outside the
+    // activation parameters so a model cannot choose a notification target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient: Option<ReviewCaller>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -71,12 +76,22 @@ impl ReviewRequestStore {
         Self { path: path.into() }
     }
 
-    /// Reserve current intent before any native call. Retrying the same request
-    /// cannot change its assignment or restore a superseded request to current.
-    pub(crate) fn reserve(
+    #[cfg(test)]
+    fn reserve(
         &self,
         draft: ReviewRequestDraft,
         required_reviewers: usize,
+    ) -> Result<ReviewIntent, ReviewRequestError> {
+        self.reserve_for(draft, required_reviewers, None)
+    }
+
+    /// Reserve current intent before any native call. Retrying the same request
+    /// cannot change its assignment, redirect its notices or make it current.
+    pub(crate) fn reserve_for(
+        &self,
+        draft: ReviewRequestDraft,
+        required_reviewers: usize,
+        recipient: Option<ReviewCaller>,
     ) -> Result<ReviewIntent, ReviewRequestError> {
         if draft.idempotency_key.0.trim().is_empty()
             || draft
@@ -111,6 +126,7 @@ impl ReviewRequestStore {
                 || existing.intent.reviewers != proposed.reviewers
                 || existing.intent.task != proposed.task
                 || existing.supersedes != draft.supersedes
+                || existing.recipient != recipient
             {
                 return Err(ReviewRequestError::KeyConflict);
             }
@@ -129,6 +145,7 @@ impl ReviewRequestStore {
         let record = RequestRecord {
             intent: proposed,
             supersedes: draft.supersedes,
+            recipient,
         };
         transaction.execute(
             "INSERT INTO review_requests(scope, request_key, record) VALUES (?1, ?2, ?3)",
@@ -151,13 +168,54 @@ impl ReviewRequestStore {
         &self,
         candidate: &ReviewCandidate,
     ) -> Result<Option<ReviewIntent>, ReviewRequestError> {
+        Ok(self.record(candidate)?.map(|record| record.intent))
+    }
+
+    pub(crate) fn recipient(
+        &self,
+        intent: &ReviewIntent,
+    ) -> Result<Option<ReviewCaller>, ReviewRequestError> {
+        Ok(self
+            .record(&intent.candidate)?
+            .filter(|record| &record.intent == intent)
+            .and_then(|record| record.recipient))
+    }
+
+    fn record(
+        &self,
+        candidate: &ReviewCandidate,
+    ) -> Result<Option<RequestRecord>, ReviewRequestError> {
         if !self.path.try_exists()? {
             return Ok(None);
         }
         let connection =
             Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        Ok(current_record(&connection, &scope(candidate)?)?.map(|record| record.intent))
+        current_record(&connection, &scope(candidate)?)
+    }
+
+    /// Only current, member-originated requests can owe a wake after restart.
+    /// Native run records decide whether any of their flows actually ended.
+    pub(crate) fn observed(&self) -> Result<Vec<ReviewIntent>, ReviewRequestError> {
+        if !self.path.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let connection =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        let mut query = connection.prepare(
+            "SELECT c.scope, r.record FROM review_current c LEFT JOIN review_requests r
+             ON r.scope = c.scope AND r.request_key = c.request_key",
+        )?;
+        let mut rows = query.query([])?;
+        let mut intents = Vec::new();
+        while let Some(row) = rows.next()? {
+            let record = decode_record(&row.get::<_, String>(0)?, row.get(1)?)?;
+            if record.recipient.is_some() {
+                intents.push(record.intent);
+            }
+        }
+        Ok(intents)
     }
 
     pub(crate) fn require_current(&self, intent: &ReviewIntent) -> Result<(), ReviewRequestError> {
@@ -254,17 +312,16 @@ fn current_record(
             |row| row.get(0),
         )
         .optional()?;
-    match body {
-        None => Ok(None),
-        Some(None) => Err(ReviewRequestError::Corrupt),
-        Some(Some(body)) => {
-            let record: RequestRecord = serde_json::from_str(&body)?;
-            if self::scope(&record.intent.candidate)? != scope {
-                return Err(ReviewRequestError::Corrupt);
-            }
-            Ok(Some(record))
-        }
+    body.map(|record| decode_record(scope, record)).transpose()
+}
+
+fn decode_record(scope: &str, body: Option<String>) -> Result<RequestRecord, ReviewRequestError> {
+    let body = body.ok_or(ReviewRequestError::Corrupt)?;
+    let record: RequestRecord = serde_json::from_str(&body)?;
+    if self::scope(&record.intent.candidate)? != scope {
+        return Err(ReviewRequestError::Corrupt);
     }
+    Ok(record)
 }
 
 #[cfg(test)]
@@ -295,6 +352,49 @@ mod tests {
             idempotency_key: IdempotencyKey(key.into()),
             supersedes: None,
         }
+    }
+
+    #[test]
+    fn notification_binding_survives_reopen_and_cannot_be_redirected() {
+        use crate::review_admission::ReviewCaller;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("requests.sqlite3");
+        let store = ReviewRequestStore::new(&path);
+        let caller = ReviewCaller::new(
+            meerkat_core::MobMemberBinding {
+                mob_id: "repository".into(),
+                role: "review_orchestrator".into(),
+                member: "coordinator".into(),
+            },
+            meerkat_core::SessionId::new(),
+        );
+        let first = store
+            .reserve_for(draft("first"), 3, Some(caller.clone()))
+            .unwrap();
+        let reopened = ReviewRequestStore::new(path);
+        assert_eq!(reopened.observed().unwrap(), vec![first.clone()]);
+        assert_eq!(reopened.recipient(&first).unwrap(), Some(caller.clone()));
+        assert_eq!(
+            reopened
+                .reserve_for(draft("first"), 3, Some(caller.clone()))
+                .unwrap(),
+            first
+        );
+        let replacement =
+            ReviewCaller::new(caller.binding().clone(), meerkat_core::SessionId::new());
+        assert!(matches!(
+            reopened.reserve_for(draft("first"), 3, Some(replacement)),
+            Err(ReviewRequestError::KeyConflict)
+        ));
+        assert!(matches!(
+            reopened.reserve(draft("first"), 3),
+            Err(ReviewRequestError::KeyConflict)
+        ));
+        let mut second = draft("second");
+        second.supersedes = Some(first.round.clone());
+        reopened.reserve(second, 3).unwrap();
+        assert_eq!(reopened.recipient(&first).unwrap(), None);
+        assert!(reopened.observed().unwrap().is_empty());
     }
 
     #[test]

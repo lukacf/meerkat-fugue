@@ -1,10 +1,8 @@
 //! In-process review admission with native caller identity.
-//! Caller and retained-work data never pass through model arguments or HTTP.
+//! The caller comes from the native tool dispatch, never model arguments or HTTP.
 
-use meerkat_core::retained_work::RetainedWorkIdentity;
 use meerkat_core::{MobMemberBinding, ToolDispatchContext};
-use meerkat_mob::run::FlowRunObserver;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::ServiceConfig;
@@ -34,11 +32,12 @@ impl ReviewSession {
             .origin_session_id()
             .cloned()
             .ok_or(AdmissionFailure::MissingCaller)?;
-        let caller = ReviewCaller {
-            binding: self.binding.clone(),
-            retained_work: context.retained_work().cloned(),
-            origin_session_id,
-        };
+        // A host continuation cannot resume a governed producer's retained
+        // work. Never substitute an ungoverned wake for that association.
+        if context.retained_work().is_some() {
+            return Err(AdmissionFailure::RetainedWork);
+        }
+        let caller = ReviewCaller::new(self.binding.clone(), origin_session_id);
         let (response, result) = oneshot::channel();
         let command = NativeReviewAdmission {
             caller,
@@ -86,38 +85,37 @@ impl NativeReviewAdmission {
         }
         .await;
         // A dropped reply does not undo admission. The same request/key
-        // recovers the original native runs. Core retains current observer
-        // work, or refreshes stale work after respawn under its actor check.
+        // recovers the original native runs and their notification binding.
         if self.response.send(result).is_err() {
             tracing::debug!("native review admission caller stopped waiting for its reply");
         }
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ReviewCaller {
     binding: MobMemberBinding,
-    retained_work: Option<RetainedWorkIdentity>,
     origin_session_id: meerkat_core::SessionId,
 }
 
 impl ReviewCaller {
+    pub(crate) fn new(
+        binding: MobMemberBinding,
+        origin_session_id: meerkat_core::SessionId,
+    ) -> Self {
+        Self {
+            binding,
+            origin_session_id,
+        }
+    }
+
     pub(crate) fn binding(&self) -> &MobMemberBinding {
         &self.binding
     }
 
     pub(crate) fn origin_session_id(&self) -> &meerkat_core::SessionId {
         &self.origin_session_id
-    }
-
-    pub(crate) fn observer(&self) -> FlowRunObserver {
-        let observer = FlowRunObserver::new(self.binding.member.as_str().into());
-        // Ordinary native sessions have no retained work. Core owns whether
-        // this observer requires governed work and validates any supplied identity.
-        match &self.retained_work {
-            Some(work) => observer.with_retained_work(work.clone()),
-            None => observer,
-        }
     }
 }
 
@@ -134,6 +132,8 @@ pub(crate) enum AdmissionFailure {
     Disabled,
     #[error("Review admission requires the native repository session binding.")]
     MissingCaller,
+    #[error("The repository cannot resume this governed review through a host continuation.")]
+    RetainedWork,
     #[error("The PR head changed. Inspect it before requesting review.")]
     CandidateChanged,
     #[error("Review candidate is unavailable: {0}")]
@@ -170,6 +170,7 @@ impl AdmissionFailure {
         match self {
             Self::Disabled => "independent_review_disabled",
             Self::MissingCaller => "native_review_caller_required",
+            Self::RetainedWork => "native_review_retained_work_unsupported",
             Self::CandidateChanged => "review_candidate_changed",
             Self::Candidate(_) => "review_candidate_unavailable",
             Self::Unavailable => "native_review_admission_unconfirmed",

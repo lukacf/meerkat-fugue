@@ -294,7 +294,11 @@ impl WorkGraphTerminalGate {
         is_terminal && !explicitly_allowed
     }
 
-    pub async fn unresolved_blocking_items(&self, issue: &str) -> Result<Vec<WorkItem>, String> {
+    /// Host-private. Callers outside this gate report only the count.
+    pub(crate) async fn unresolved_blocking_items(
+        &self,
+        issue: &str,
+    ) -> Result<Vec<WorkItem>, String> {
         let service = workgraph_service_for_mob(&self.state_path, &self.mob_id)?;
         list_all_items(
             &service,
@@ -365,11 +369,14 @@ fn workgraph_service_for_mob(path: &Path, mob_id: &str) -> Result<WorkGraphServi
         .map_err(|error| format!("open WorkGraph store at {}: {error}", path.display()))?;
     let realm = meerkat_core::mob_realm_id(mob_id)
         .map_err(|error| format!("resolve Fugue WorkGraph realm: {error}"))?;
+    // A default reader is outside all named audiences. The host gate must
+    // count private prerequisites as well, within this exact realm only.
     Ok(WorkGraphService::with_scope(
         Arc::new(store),
         realm.as_str(),
         meerkat::WorkNamespace::default(),
-    ))
+    )
+    .with_audience_grant(meerkat::WorkGraphAudienceGrant::host()))
 }
 
 fn target_state_name(input: &MoveIssueInput) -> Result<&str, String> {
@@ -401,14 +408,9 @@ pub(crate) async fn canonical_issue_identifier(
 }
 
 fn unresolved_terminal_move_message(issue: &str, target_state: &str, items: &[WorkItem]) -> String {
-    let summary = items
-        .iter()
-        .take(5)
-        .map(|item| format!("{} ({:?}, rev {})", item.title, item.status, item.revision))
-        .collect::<Vec<_>>()
-        .join("; ");
+    // This message may be returned to a reader outside the item's audience.
     format!(
-        "refusing to move {issue} to non-Blocked terminal state {target_state:?}: {} unresolved Fugue WorkGraph obligation(s) remain. Send the issue back through the pipeline and have the reviewer close completed items before terminal success. Open items: {summary}",
+        "refusing to move {issue} to non-Blocked terminal state {target_state:?}: {} unresolved Fugue WorkGraph obligation(s) remain. Have the reviewer inspect the issue's prerequisites in WorkGraph before terminal success.",
         items.len()
     )
 }
@@ -469,6 +471,50 @@ mod tests {
                 id: crate::tools::LinearIssueId(issue.id.0),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn private_review_obligations_block_completion_without_leaking_their_titles() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("workgraph.sqlite3");
+        use meerkat::WorkGraphStore;
+        let audience = meerkat::WorkAudience::new("review-council").unwrap();
+        let store = SqliteWorkGraphStore::open(&path).unwrap();
+        store.opt_into_named_audiences().await.unwrap();
+        let service = WorkGraphService::with_scope(
+            Arc::new(store),
+            meerkat_core::mob_realm_id("ensemble-page")
+                .unwrap()
+                .as_str(),
+            meerkat::WorkNamespace::default(),
+        );
+        let private = service.clone().with_audience_grant(
+            meerkat::WorkGraphAudienceGrant::member_of([audience.clone()])
+                .assigning([audience.clone()]),
+        );
+        let request = serde_json::from_value(serde_json::json!({
+            "title": "Confidential review finding",
+            "labels": [FUGUE_WORKGRAPH_LABEL, issue_workgraph_label("PAGE-1"), FUGUE_WORKGRAPH_BLOCKING_LABEL]
+        })).unwrap();
+        private
+            .create_with_audience(request, audience)
+            .await
+            .unwrap();
+        assert!(
+            service
+                .list(WorkItemFilter::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let gate = WorkGraphTerminalGate::new(&path, vec!["Done".into()], Vec::new())
+            .for_mob("ensemble-page");
+        let items = gate.unresolved_blocking_items("PAGE-1").await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(
+            !unresolved_terminal_move_message("PAGE-1", "Done", &items)
+                .contains("Confidential review finding")
+        );
     }
 
     #[tokio::test]

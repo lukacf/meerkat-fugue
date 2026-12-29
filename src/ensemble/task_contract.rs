@@ -38,10 +38,9 @@ during that study.";
 
 pub(super) const RELEASE_CONTRACT: &str = "Reviewed delivery protocol:\n\
 For a coding objective, record its scope and acceptance criteria in WorkGraph. Delegate bounded \
-work to the appropriate existing specialists using ensemble_delegate; the native flow returns \
-their final output to the representative automatically. Use ordinary peer messages for discussion, \
-not as the only completion channel for required work. Keep the returned run_id with the work item. \
-A pending native delegation is not a reason to reassign or repeat its work.\n\n\
+work to the appropriate existing specialists using workgraph_order_offer and notify them by \
+peer message. Check the order and evidence on its item before accepting the result. A pending \
+order does not justify reassigning or repeating work.\n\n\
 Commit the implementation before requesting final review. Obtain an independent specialist's \
 review and meaningful test results for the same full Git commit. Do not let a release owner switch \
 branches, amend commits, or merge while implementation or review of that candidate is still pending. \

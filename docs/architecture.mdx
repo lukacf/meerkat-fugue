@@ -26,6 +26,7 @@ flowchart LR
     Signals --> Meta["Meta unified runtime"]
     Host <--> Meta
     Meta --> Core["Meerkat mob, members and sessions"]
+    Core <--> Orders["WorkGraph orders, claims and evidence"]
     Core --> State["Native durable state"]
     Meta --> Console["Shared agent console"]
 ```
@@ -34,12 +35,27 @@ flowchart LR
 
 | Owner | Responsibility |
 | --- | --- |
+| Repository representative | Accept operator objectives, offer bounded work to specialists, verify results and coordinate with configured peer repositories. |
 | Repository coordinator (Kapellmeister) | Coordinate repository work, issue leads and final PR handoff through scoped native tools. |
 | Issue leads and execution members | Plan, implement and review bounded work; consult specialists and report evidence. |
 | Domain specialists | Retain repository knowledge and respond to relevant questions and subscribed path changes. |
 | Meerkat and Meta | Native execution, member identity, input admission, session history, lifecycle events, persistence and console state. |
 | Fugue host | Poll external systems, prepare workspaces, provide scoped tools, save notifications, enforce delivery safeguards and project typed lifecycle evidence. |
 | Tracker | Expose issues, operator actions and configured workflow lanes. The Workpad records human-readable progress and evidence. |
+
+## Colony startup and recovery
+
+Each repository has one Meta unified runtime. Its roster declares the
+representative, specialists and any queue coordinator. Core applies the
+repository's role wiring to new issue members and their forks. Meta restores
+sessions and reconciles peer links before the host accepts work. A bilateral
+topology coordinator connects the configured representatives across mobs.
+
+Within a repository, a WorkGraph assignment becomes a claimed item when its
+recipient accepts. The recipient attaches evidence before closing the order
+as completed. A peer message wakes the other party. After a restart, members
+can read the current order and its evidence by ID and reuse the same input
+key for a retry. Review verdicts remain separate from these assignments.
 
 The host does not run a planner/coder/reviewer turn loop or reconstruct native
 session history. Tracker status and Workpad prose cannot establish native
