@@ -759,3 +759,31 @@ fn final_review_policy_requires_distinct_profile_quota_and_at_least_three_member
         Err(ReviewProofError::Unavailable)
     ));
 }
+
+#[test]
+fn only_keyed_terminal_runs_with_exact_targets_can_wake_the_requester() {
+    let fixture = Fixture::new();
+    let mut run = fixture.runs[0].0.clone();
+    for status in [MobRunStatus::Pending, MobRunStatus::Running] {
+        run.status = status;
+        assert!(notifications::terminal_intent(&run).unwrap().is_none());
+    }
+    for status in [
+        MobRunStatus::Failed,
+        MobRunStatus::Canceled,
+        MobRunStatus::Completed,
+    ] {
+        run.status = status;
+        assert_eq!(
+            notifications::terminal_intent(&run).unwrap().as_ref(),
+            Some(&fixture.intent),
+        );
+    }
+    let original_targets = run.role_targets.take();
+    assert!(notifications::terminal_intent(&run).unwrap().is_none());
+    run.role_targets = Some(FlowRoleTargets::new([("code", ["impostor".into()])]).unwrap());
+    assert!(notifications::terminal_intent(&run).unwrap().is_none());
+    run.role_targets = original_targets;
+    run.run_id = RunId::for_work_execution(&run.mob_id, &run.flow_id, "some-other-admission");
+    assert!(notifications::terminal_intent(&run).unwrap().is_none());
+}

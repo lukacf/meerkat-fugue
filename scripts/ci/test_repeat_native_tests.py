@@ -38,14 +38,15 @@ elif '--list' in sys.argv:
     if 'runtime_members' in selection:
         print(selection + ': test')
     else:
-        print('ensemble::runtime::tests::native_flow_delivers_worker_final_without_peer_reply: test')
-        print('ensemble::runtime::tests::native_flow_delivers_worker_failure_without_peer_reply: test')
+        print('ensemble::runtime::tests::work_order_tests::native_order_requires_evidence_and_survives_replay: test')
+        print('ensemble::runtime::tests::work_order_tests::native_order_records_failed_assignment_after_restart: test')
+        print('ensemble::runtime::tests::review_context_tests::native_review_replays_missed_terminals_and_delivers_live_wakes_once: test')
 elif 'runtime_members' in selection:
     assert os.environ['FUGUE_ISOLATED_RUNTIME_TEST'] == 'runtime_members_emit_canonical_structural_events'
     Path(os.environ['FUGUE_TEST_EVIDENCE_DIR'], 'runtime.sqlite3').write_bytes(b'fixture state')
     print(os.environ.get('FIXTURE_OUTPUT', 'test result: ok. 1 passed;'), flush=True)
 else:
-    print('test result: ok. 2 passed;', flush=True)
+    print('test result: ok. 3 passed;', flush=True)
 '''
 
 

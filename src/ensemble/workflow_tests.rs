@@ -299,9 +299,9 @@ async fn native_team_plans_edits_and_independently_reviews() {
     let native = ensemble.repository(&repo).expect("native");
     let status = ensemble.status().await.expect("status");
     for member in &status.repositories[0].members {
-        let alias = member.runtime_alias.as_ref().expect("materialized alias");
+        assert!(member.runtime_alias.is_some());
         let (peer, _, _) = native
-            .local_member_peer_info(alias)
+            .local_member_peer_info(&member.identity)
             .await
             .expect("peer identity");
         script

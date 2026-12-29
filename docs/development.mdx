@@ -69,8 +69,10 @@ delete another build's target or lock files to resolve contention.
 
 ### Native qualification evidence
 
-CI separately repeats the native handoff checks five times and the retirement
-check twenty times with four trials in parallel. Every phase writes its log and
+CI repeats three native tests five times. They exercise WorkGraph assignment
+replay, successful and failed closure, and recovery of a review notification
+for a complete round. It also runs the retirement check twenty times with four
+trials in parallel. Every phase writes its log and
 a JSON record from startup. The `native-retirement-evidence` artifact retains
 successful diagnostics, failures and unfinished trials, plus the test
 executable's SHA-256. A zero exit code cannot hide a transcript conflict or an
@@ -185,8 +187,9 @@ the order of qualification; it does not waive failures.
 
 ### Current review request
 
-Review selection belongs to repository authority. Fugue records only the current
-request intent in `review-requests.sqlite3`, alongside the other repository state.
+Review selection belongs to repository authority. Fugue records the request
+intent and the requesting coordinator's original session in
+`review-requests.sqlite3`, alongside the other repository state.
 Native runs retain ownership of dispatch, lifecycle and reviewer verdicts. Include
 the request database in complete state backups.
 

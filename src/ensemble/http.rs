@@ -129,13 +129,16 @@ async fn routes(runtime: Arc<EnsembleRuntime>, queue_enabled: bool) -> anyhow::R
         app = app
             .nest(
                 &prefix,
-                native.build_console_json_router(RuntimeDecisionState::local_console(
-                    ConsolePolicy {
-                        require_app_auth: false,
-                        ..ConsolePolicy::default()
-                    },
-                    None,
-                )),
+                native.build_console_json_router_with_policy(
+                    RuntimeDecisionState::local_console(
+                        ConsolePolicy {
+                            require_app_auth: false,
+                            ..ConsolePolicy::default()
+                        },
+                        None,
+                    ),
+                    Arc::new(crate::meta_runtime::FugueConsoleVisibilityPolicy),
+                ),
             )
             .route(
                 &format!("/repos/{id}/console"),

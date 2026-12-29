@@ -20,6 +20,28 @@ It runs directly against local checkouts and accepts objectives from the cockpit
 or CLI. Fugue's existing Linear queue mode continues to serve issue-driven
 workflows with their own isolated workspaces.
 
+## How the colony assigns work
+
+A deployment is a colony of repository mobs. Each mob declares its representative,
+domain specialists and, for a bound issue queue, Kapellmeister as durable Meta
+identities. Core applies the same role wiring to later ticket members and forks.
+Meta verifies the registered roster and reconciles the links on restart.
+Only configured representative pairs connect repositories.
+
+For a bounded assignment the representative uses `workgraph_order_offer` with
+the specialist's durable identity, a stable input key and explicit acceptance
+criteria. The representative sends the order ID through native peer messaging.
+The specialist can decline, or accept and claim the work. A completed order
+requires evidence on the item. After closing or declining, the specialist
+notifies the requester, who reads back the order and evidence. Order changes
+alone do not wake a peer. After interruption, inspect pending orders and their
+current versions before repeating a notification. The order stays in WorkGraph
+across restarts. Independent PR reviews still use role-targeted native flows.
+
+For the 0.9.37 build, use fresh state. The
+[storage notes](../scripts/distribution/README.md#native-runtime-compatibility)
+explain how to retain older installations.
+
 ## Start a team
 
 Configure the provider credentials used by your chosen Meerkat model. To add

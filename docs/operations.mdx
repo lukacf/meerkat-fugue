@@ -106,6 +106,13 @@ in [the 0.9.3 guide](./upgrading-0.9.3.mdx).
 
 ## Upgrade and roll back
 
+**Moving from the custom 0.9.14 runtime to stock Meerkat 0.9.37 requires
+fresh state.** The new runtime uses mob schema 12. It cannot resume schema 13
+or the old Fugue delegation flows. Preserve the old executable and its complete
+state together. Never edit the schema number or start both installations
+against the same queue. The older storage migration command cannot convert
+these observer records. See the [runtime compatibility notes](../scripts/distribution/README.md#native-runtime-compatibility).
+
 1. Record the running build identity and save the exact release archive,
    manifest/checksum and matching installer version.
 2. Finish or deliberately park sensitive work, especially a pending merge. Stop

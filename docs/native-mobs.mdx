@@ -114,27 +114,27 @@ The MCP boundary must expose protocol-compatible `tools/list` descriptors with
 
 ## Native review completion
 
-Review admission binds the coordinator's actual native member and session to the
-selected review runs. Caller identity comes from the native dispatch context,
-not from model-supplied arguments. When that context includes retained work,
-Fugue forwards it unchanged; the native runtime enforces whether governed work
-is required. Ordinary native sessions can admit review without it. Retrying the
-same request and key recovers the original run references rather than creating
-replacement reviews.
+Fugue records the requesting coordinator's actual native member, role and
+session with the review request. The dispatch context supplies that identity.
+Only an ordinary native session can admit a review. This build refuses retained
+work because a host continuation cannot carry its governed authority. An
+identical request and key recover the original native runs.
 
-After its initial status read, a coordinator with pending reviews ends its turn.
-The native runtime queues completion notifications, allowing the coordinator to
-resume without polling or a monitoring helper. A notification reports terminal
-status; it does not carry an approval verdict. The coordinator re-reads all
-original references and invokes the configured completion action only after
-every selected review is terminal. Failed or canceled reviews remain blockers.
+After admission, the coordinator ends its turn. Fugue subscribes to native
+flow terminals and checks the durable runs again after a restart or a lost
+subscription. Once all selected runs are terminal, it queues a single keyed
+continuation for the original session with the final status of each run.
+A replacement coordinator cannot inherit those notices. The coordinator can
+proceed without broad mob management privileges. The completion action reads
+the original typed results to establish approval. A failed or canceled run
+keeps the gate blocked.
 
-The host verifies native results, reviewer independence and the current PR head.
-The configured final merge gate also checks required CI and Work Graph
-obligations before merging. Recovery must preserve the original requests and both native mob and runtime stores.
-Restore them together with the matching executable release when rolling back;
-replacing only the binary does not undo changes to stored observer or
-continuation data.
+Before merging, the host checks reviewer independence, the current PR head,
+the review results, required CI and WorkGraph obligations. Back up the review
+requests and both native stores together. Use the matching executable and
+complete state snapshot for rollback. See the
+[storage compatibility notes](../scripts/distribution/README.md#native-runtime-compatibility)
+when moving from the custom observer build.
 
 ## Workpad handoff contract
 

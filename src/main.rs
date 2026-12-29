@@ -482,6 +482,10 @@ async fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    meerkat_fugue::colony::preflight(&meerkat_fugue::meta_runtime::meta_runtime_state_path(
+        &manager.effective().meerkat,
+    ))
+    .await?;
     let (refresh_tx, refresh_rx) = mpsc::channel(8);
     let mut orchestrator = Orchestrator::new(manager, refresh_rx)?;
     let state = orchestrator.shared_state();

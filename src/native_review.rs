@@ -224,24 +224,6 @@ pub async fn admit(
     intent: &ReviewIntent,
     required_reviewers: usize,
 ) -> Result<ReviewReference, ReviewAdmissionError> {
-    admit_with_observer(handle, intent, required_reviewers, None).await
-}
-
-pub(crate) async fn admit_observed(
-    handle: &meerkat_mob::MobHandle,
-    intent: &ReviewIntent,
-    required_reviewers: usize,
-    observer: meerkat_mob::run::FlowRunObserver,
-) -> Result<ReviewReference, ReviewAdmissionError> {
-    admit_with_observer(handle, intent, required_reviewers, Some(observer)).await
-}
-
-async fn admit_with_observer(
-    handle: &meerkat_mob::MobHandle,
-    intent: &ReviewIntent,
-    required_reviewers: usize,
-    observer: Option<meerkat_mob::run::FlowRunObserver>,
-) -> Result<ReviewReference, ReviewAdmissionError> {
     intent.validate(required_reviewers)?;
     // Validate every installed definition before admitting any profile.
     for (role, _) in intent.reviewers.bound_roles() {
@@ -261,29 +243,14 @@ async fn admit_with_observer(
     for (role, members) in intent.reviewers.bound_roles() {
         let targets = FlowRoleTargets::new([(role.clone(), members.iter().cloned())])
             .map_err(|_| ReviewProofError::InvalidIntent)?;
-        let admission = match &observer {
-            Some(observer) => {
-                handle
-                    .run_flow_with_role_targets_and_external_identity_observed(
-                        flow_id(role),
-                        params.clone(),
-                        targets,
-                        &identity,
-                        observer.clone(),
-                    )
-                    .await
-            }
-            None => {
-                handle
-                    .run_flow_with_role_targets_and_external_identity(
-                        flow_id(role),
-                        params.clone(),
-                        targets,
-                        &identity,
-                    )
-                    .await
-            }
-        };
+        let admission = handle
+            .run_flow_with_role_targets_and_external_identity(
+                flow_id(role),
+                params.clone(),
+                targets,
+                &identity,
+            )
+            .await;
         let run = admission.map_err(|error| match error {
             meerkat_mob::MobError::FlowRunIdempotencyConflict { run_id, flow_id } => {
                 ReviewAdmissionError::Conflict { run_id, flow_id }
@@ -609,17 +576,20 @@ pub async fn read(
             .await
             .map_err(|_| ReviewProofError::Unavailable)?;
         let mut cursor = 0;
-        while cursor < frontier {
+        // Host journal records share the cursor space but are absent from
+        // structural event pages. A trailing gap is legal. Verification below
+        // still requires every selected target's own dispatch and completion.
+        'scan: while cursor < frontier {
             let page = events
                 .poll_strict(cursor, 128)
                 .await
                 .map_err(|_| ReviewProofError::Unavailable)?;
             if page.is_empty() {
-                return Err(ReviewProofError::InvalidLedger);
+                break;
             }
             for event in page {
                 if event.cursor > frontier {
-                    break;
+                    break 'scan;
                 }
                 if event.cursor <= cursor {
                     return Err(ReviewProofError::InvalidLedger);
@@ -803,6 +773,9 @@ fn verify(
     }
     Ok(verified)
 }
+
+mod notifications;
+pub(crate) use notifications::recover_notifications;
 
 #[cfg(test)]
 mod tests;

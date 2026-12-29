@@ -202,17 +202,20 @@ def main():
                 raise RuntimeError(f'Native phase {name} failed; see retained evidence')
             return (report_dir / f'{name}.log').read_text(errors='replace')
 
-        selection = 'native_flow_delivers_worker'
-        listing = phase('handoff-list', [selection, '--list'], 15)
+        required = [
+            'ensemble::runtime::tests::work_order_tests::native_order_requires_evidence_and_survives_replay',
+            'ensemble::runtime::tests::work_order_tests::native_order_records_failed_assignment_after_restart',
+            'ensemble::runtime::tests::review_context_tests::native_review_replays_missed_terminals_and_delivers_live_wakes_once',
+        ]
+        selection = [*required, '--exact']
+        listing = phase('handoff-list', [*selection, '--list'], 15)
         selected = {line.removesuffix(': test') for line in listing.splitlines() if line.endswith(': test')}
-        required = {
-            'ensemble::runtime::tests::native_flow_delivers_worker_final_without_peer_reply',
-            'ensemble::runtime::tests::native_flow_delivers_worker_failure_without_peer_reply',
-        }
-        if not required <= selected:
+        if set(required) != selected:
             raise RuntimeError('The executable is missing required native restart tests')
         for attempt in range(1, 6):
-            phase(f'handoff-{attempt:02}', [selection], 60)
+            output = phase(f'handoff-{attempt:02}', selection, 60)
+            if f'test result: ok. {len(required)} passed;' not in output:
+                raise RuntimeError('The native restart tests did not all execute')
         listing = phase('retirement-list', [RETIREMENT_TEST, '--exact', '--list'], 15)
         if RETIREMENT_TEST + ': test' not in listing.splitlines():
             raise RuntimeError('The executable is missing the native retirement qualification test')

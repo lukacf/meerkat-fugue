@@ -194,6 +194,26 @@ impl KapellmeisterHostToolExecutor for NativeKapellmeisterHostToolExecutor<'_> {
     }
 }
 
+const NATIVE_REVIEW_COORDINATION: &str = "\
+Select distinct existing specialists from the repository directory. Use the exact native profile names and identities. \
+Exclude everyone who implemented this issue or participated in its execution team. \
+If there are too few eligible specialists, keep review blocked and report missing coverage to Kapellmeister. \
+Never create replacement reviewers or run review flows yourself. The host verifies your selection against the current roster.\n\
+Create review execution obligations in the repository native realm and default WorkGraph namespace. \
+Label them fugue, issue:<canonical issue identifier>, and blocking. Keep that exact workgraph_scope.\n\
+Call fugue_admit_independent_review with the issue, repository, PR number, immutable head_sha, \
+profile-to-identity reviewers map, task and a stable idempotency_key. Record focus areas and selection rationale in the task. \
+If admission is uncertain, retry the identical assignment and key. A replacement requires the current request ID in supersedes and a new key.\n\
+Keep intent.round and the exact native_review.runs IDs from admission. End this turn after admission. \
+When all selected runs reach a terminal state, the host queues one notification for that round. \
+Do not poll, sleep or create monitoring helpers. Ignore notices for other rounds. \
+Match the notice to intent.round and check the reported terminal status for every original run ID. \
+If a run is missing, failed or canceled, keep merge blocked and report the blocker to Kapellmeister.\n\
+Only after every run completed, close the execution obligations and preserve unresolved findings as blockers. \
+A notification conveys no approval. The completion action verifies each selected specialist's typed result and \
+dispatch evidence against the current request and exact PR head. Send only the original native_review references \
+as proof, never copied verdicts, peer messages or timeout claims.";
+
 fn final_pr_gate_native_launch_template(
     request: &FinalPrGateStartRequest,
     mcp_tools: &[String],
@@ -221,7 +241,14 @@ pub(crate) fn final_pr_gate_native_launch_template_with_profile(
     );
     for member in &mut template.members {
         member.agent.additional_instructions = Some(vec![format!(
-            "You coordinate the repository's final PR review for PR #{} ({}), exact head {}. Select the minimum number of distinct independent EXISTING repository specialists required by the host-generated assignment instructions, excluding everyone who implemented this issue. Configured profile selectors: {:?}. Each required entry needs a distinct specialist of that existing native profile; multiple entries for the same profile need multiple distinct members. Inspect the specialist directory and native roster; never create replacement reviewers or profiles. If the existing specialists cannot cover the required profiles, report the missing coverage to Kapellmeister as blocked. Record the chosen focus areas and rationale in the task. Create review-execution obligations in the repository native realm and default WorkGraph namespace, labelled fugue, issue:<canonical issue identifier>, and blocking. Call fugue_admit_independent_review with the canonical issue, repository, PR number, immutable head_sha, selected profile-to-identity reviewers, task and a stable request key. Retry uncertain admission with identical arguments; a replacement requires the current request ID in supersedes and a new key. Do not run review flows yourself. Native flows collect each selected specialist's typed review. After admission, inspect the returned native run references with mob_flow_status. Admission binds you as their observer. If any run is still pending, end this turn and wait for its native completion notification; do not poll, sleep or create monitoring helpers. On each notification, re-read all the original run references and continue only after every selected run is terminal. Close completed execution obligations and keep unresolved findings blocking. Call fugue_complete_final_pr_gate with the native_review references and exact workgraph_scope after every selected run completes. Do not submit copied verdicts or claim a failed/canceled run passed. That configured host action owns fresh review, CI, WorkGraph and merge checks, records the actual merge result, and projects success/rework/blocked lanes. If native execution cannot finish, report the terminal blocker to Kapellmeister instead of waiting indefinitely. Never call the independent-review completion action for this final-gate assignment.\n\n{}",
+            "You coordinate final review for PR #{} ({}), exact head {}. \
+             Select the minimum number of reviewers required by the assignment and configured profile selectors {:?}. \
+             Each required entry needs a distinct specialist of that native profile, even for repeated profiles.\n\n\
+             {NATIVE_REVIEW_COORDINATION}\n\n\
+             Call fugue_complete_final_pr_gate with native_review and the exact workgraph_scope. \
+             This action owns fresh review, CI, WorkGraph and merge checks, records the actual merge result, \
+             and projects the success, rework or blocked lane. Never merge directly or call the independent-review \
+             completion action for this final gate.\n\n{}",
             request.pr.number.0,
             request.pr.url,
             request.pr.head_sha.0,
@@ -251,7 +278,12 @@ pub fn independent_review_native_launch_template(
             tools: review_agent_tools(["mob", "shell", "comms", "workgraph"], mcp_tools),
             skills: Vec::new(),
             additional_instructions: Some(vec![format!(
-                "You are the Fugue independent review orchestrator for PR #{} ({}). Inspect the issue, PR metadata, touched modules and WorkGraph obligations. Choose the configured number of independent existing repository specialists from the specialist directory, verify their identities and profiles in the native roster, and exclude anyone who implemented this change. Record their focus areas and your selection rationale in the task. Create reviewer obligations in this repository's native realm and default WorkGraph namespace, labelled fugue, issue:<issue identifier>, and blocking; retain that exact workgraph_scope. Call fugue_admit_independent_review with the issue, repository, PR number, immutable head_sha, profile-to-identity reviewers map, task and a stable idempotency_key. Do not spawn reviewers or run review flows directly. The host reserves the current request before native admission. On an uncertain response retry the identical request and key. To replace a failed, canceled, superseded or outdated assignment, inspect the current request and supply its ID in supersedes with a new key. Native flows dispatch the immutable assignment and record typed verdicts using schema {:?}. After admission, inspect the returned native run references with mob_flow_status. Admission binds you as their observer. If any run is still pending, end this turn and wait for its native completion notification; do not poll, sleep or create monitoring helpers. On each notification, re-read all the original run references and continue only after every selected run is terminal. Complete the review-execution obligations only after their corresponding native runs complete, preserving unresolved findings as blockers. Then call fugue_complete_independent_review with those native_review references and the exact workgraph_scope. Do not submit copied verdicts, peer prose or timeout claims as completion. If native execution fails, is canceled or cannot finish, report the blocker to Kapellmeister and keep merge blocked. Fugue projects verified native results to the configured tracker.\n\n{}",
+                "You coordinate independent review for PR #{} ({}). Inspect the issue, PR metadata, changed modules \
+                 and WorkGraph obligations. Select the configured number of reviewers. The native flows dispatch the \
+                 immutable assignment and record typed verdicts using schema {:?}.\n\n\
+                 {NATIVE_REVIEW_COORDINATION}\n\n\
+                 Call fugue_complete_independent_review with native_review and the exact workgraph_scope. \
+                 Fugue projects verified results to the configured tracker. This assignment never authorizes a merge.\n\n{}",
                 request.pull_request.number.0,
                 request.pull_request.url,
                 crate::independent_review::INDEPENDENT_REVIEW_SCHEMA_VERSION,

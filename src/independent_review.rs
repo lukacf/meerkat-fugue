@@ -150,7 +150,7 @@ pub fn independent_review_admission_input_schema() -> Value {
             "pull_request": {"type":"integer", "minimum":1},
             "head_sha": {"type":"string", "description":"Expected immutable PR head; host rechecks it."},
             "reviewers": {"type":"object", "minProperties":1,
-                "description":"Map existing native profile names to selected existing specialist identities. Use the repository specialist directory and native roster. Never create replacement reviewers.",
+                "description":"Map native profile names to existing specialist identities from the repository directory. The host checks these against the native roster. Never create replacement reviewers.",
                 "additionalProperties":{"type":"array", "minItems":1, "uniqueItems":true, "items":{"type":"string", "minLength":1}}},
             "task": {"type":"string", "minLength":1},
             "idempotency_key": {"type":"string", "minLength":1, "description":"Reuse the same key and unchanged assignment after an uncertain response."},

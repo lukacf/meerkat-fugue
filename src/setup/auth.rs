@@ -2,7 +2,9 @@
 mod copilot;
 use super::connections::{ModelProvider, Secret};
 use anyhow::{Context, Result, bail};
-use meerkat_core::{AuthBindingRef, BindingId, BindingOrigin, Config, Provider, RealmId};
+use meerkat_core::{
+    AuthBindingRef, BindingId, BindingOrigin, Config, Provider, RealmConfigSection,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, process::Stdio, sync::Arc, time::Duration};
 use tokio::{io::AsyncWriteExt, sync::Mutex};
@@ -10,7 +12,47 @@ use tokio::{io::AsyncWriteExt, sync::Mutex};
 #[derive(Default, Deserialize, Serialize)]
 struct HostConnections {
     #[serde(default)]
-    realm: BTreeMap<String, meerkat_core::connection::RealmConfigSection>,
+    realm: BTreeMap<String, RealmConfigSection>,
+}
+
+/// Keep native admission across the conflict check and write. An rkat login
+/// in a different process must never turn a missing route into an overwrite.
+async fn update_global_routes(
+    path: &Path,
+    additions: impl FnOnce(Option<&RealmConfigSection>) -> Result<RealmConfigSection>,
+) -> Result<Config> {
+    let store = Arc::new(meerkat_core::FileConfigStore::new(
+        path.to_path_buf(),
+        meerkat_models::canonical(),
+    ));
+    let runtime = meerkat_core::ConfigRuntime::new(
+        store,
+        path.parent()
+            .context("Config document has no parent")?
+            .join("config_state.json"),
+    );
+    let guard = meerkat_core::AdmissionGuard::try_acquire(runtime.admission_fences())
+        .map_err(|_| anyhow::anyhow!("Cannot lock rkat account configuration. Retry shortly."))?;
+    let snapshot = runtime
+        .get()
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not read rkat account configuration"))?;
+    let section = additions(snapshot.config.realm.get("global"))?;
+    if section == RealmConfigSection::default() {
+        return Ok(snapshot.config);
+    }
+    let patch = HostConnections {
+        realm: BTreeMap::from([("global".into(), section)]),
+    };
+    let updated = runtime
+        .patch_under(
+            &guard,
+            meerkat_core::ConfigDelta(serde_json::to_value(patch)?),
+            Some(snapshot.generation),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not register the account in rkat configuration"))?;
+    Ok(updated.config)
 }
 
 #[derive(Debug, Serialize)]
@@ -40,37 +82,28 @@ async fn accounts_at(path: &Path) -> Result<Vec<Account>> {
     let Some(global) = config.realm.get("global") else {
         return Ok(Vec::new());
     };
-    let mut accounts = Vec::new();
-    for (id, binding) in &global.binding {
-        let backend = global
-            .backend
-            .get(&binding.backend_profile)
-            .context("rkat binding has no backend")?;
-        let provider = match backend.provider.as_str() {
-            "openai" => ModelProvider::Openai,
-            "anthropic" => ModelProvider::Anthropic,
-            "gemini" => ModelProvider::Gemini,
-            _ => continue,
-        };
+    // Meerkat expands a configured Copilot account into its provider routes.
+    // Never infer account names from environment variables or read tokens.
+    const INVALID: &str =
+        "An rkat account needs configuration repair. Run rkat auth bindings to inspect it.";
+    let realm = meerkat_core::RealmConnectionSet::from_config("global", global)
+        .map_err(|_| anyhow::anyhow!(INVALID))?;
+    let mut accounts = Vec::with_capacity(realm.bindings.len());
+    for id in realm.bindings.keys() {
         let reference = AuthBindingRef {
-            realm: RealmId::global(),
-            binding: BindingId::parse(id)?,
+            realm: realm.realm_id.clone(),
+            binding: BindingId::parse(id).map_err(|_| anyhow::anyhow!(INVALID))?,
             profile: None,
             origin: BindingOrigin::Configured,
         };
-        // Use native resolution, including shared credential accounts and constraints.
-        let target = meerkat_core::resolve_auth_binding_or_default_for_provider(
-            &config,
-            provider.native(),
-            Some(&reference),
-            Some(&RealmId::global()),
-            false,
-        )
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "An rkat account needs configuration repair. Run rkat auth bindings to inspect it."
-            )
-        })?;
+        let target = meerkat_core::resolve_explicit_auth_binding_target(&config, &reference)
+            .map_err(|_| anyhow::anyhow!(INVALID))?;
+        let provider = match target.backend.provider {
+            Provider::OpenAI => ModelProvider::Openai,
+            Provider::Anthropic => ModelProvider::Anthropic,
+            Provider::Gemini => ModelProvider::Gemini,
+            Provider::SelfHosted | Provider::Other => continue,
+        };
         accounts.push(Account {
             auth_binding: target.auth_binding,
             provider,
@@ -87,13 +120,6 @@ impl ModelProvider {
             Self::Openai => "openai",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
-        }
-    }
-    fn native(self) -> Provider {
-        match self {
-            Self::Openai => Provider::OpenAI,
-            Self::Anthropic => Provider::Anthropic,
-            Self::Gemini => Provider::Gemini,
         }
     }
 
@@ -123,9 +149,16 @@ impl ModelProvider {
 /// non-secret route in its owning global document using Meerkat's config store.
 /// Never replace an existing OAuth, custom backend, or shared credential route.
 async fn ensure_api_key_binding(path: &Path, provider: ModelProvider) -> Result<()> {
+    update_global_routes(path, |existing| missing_api_key_route(existing, provider)).await?;
+    Ok(())
+}
+
+fn missing_api_key_route(
+    existing: Option<&RealmConfigSection>,
+    provider: ModelProvider,
+) -> Result<RealmConfigSection> {
     use meerkat_core::{
-        AuthProfileConfig, BackendProfileConfig, ConfigDelta, ConfigStore, CredentialSourceSpec,
-        FileConfigStore, ProviderBindingConfig, RealmConfigSection,
+        AuthProfileConfig, BackendProfileConfig, CredentialSourceSpec, ProviderBindingConfig,
     };
     let id = format!("default_{}", provider.name());
     let (backend_kind, auth_method) = provider.api_key_route();
@@ -151,12 +184,7 @@ async fn ensure_api_key_binding(path: &Path, provider: ModelProvider) -> Result<
         policy: Default::default(),
         provider_default: false,
     };
-    let store = FileConfigStore::new(path.to_path_buf(), meerkat_models::canonical());
-    let config = store
-        .get()
-        .await
-        .map_err(|_| anyhow::anyhow!("Could not read rkat account configuration"))?;
-    if let Some(global) = config.realm.get("global") {
+    if let Some(global) = existing {
         if global
             .backend
             .get(&id)
@@ -175,25 +203,15 @@ async fn ensure_api_key_binding(path: &Path, provider: ModelProvider) -> Result<
             && global.auth.contains_key(&id)
             && global.binding.contains_key(&id)
         {
-            return Ok(());
+            return Ok(RealmConfigSection::default());
         }
     }
-    let section = RealmConfigSection {
+    Ok(RealmConfigSection {
         backend: BTreeMap::from([(id.clone(), backend)]),
         auth: BTreeMap::from([(id.clone(), auth)]),
         binding: BTreeMap::from([(id, binding)]),
         ..Default::default()
-    };
-    let patch = HostConnections {
-        realm: BTreeMap::from([("global".into(), section)]),
-    };
-    store
-        .patch(ConfigDelta(serde_json::to_value(patch)?))
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("Could not register the API-key account in rkat configuration")
-        })?;
-    Ok(())
+    })
 }
 
 /// Secret travels through stdin only. The native CLI chooses storage and writes
@@ -292,11 +310,10 @@ impl Login {
         if matches!(provider, LoginProvider::Copilot) {
             *self.status.lock().await = LoginStatus::Waiting;
             let status = Arc::clone(&self.status);
-            let directory = directory.to_path_buf();
             let cancel = tokio_util::sync::CancellationToken::new();
             *self.cancel.lock().await = Some(cancel.clone());
             *operation = Some(tokio::spawn(async move {
-                if copilot::login(&directory, &status, &cancel).await.is_err() {
+                if copilot::login(&status, &cancel).await.is_err() {
                     *status.lock().await = LoginStatus::Failed {
                         error: "GitHub Copilot sign-in could not complete. Retry sign-in; existing accounts have been preserved.",
                     };
@@ -384,6 +401,33 @@ mod tests {
         assert!(matches!(login.status().await, LoginStatus::CopilotComplete));
         login.cancel().await.unwrap();
         assert!(matches!(login.status().await, LoginStatus::CopilotComplete));
+    }
+
+    #[tokio::test]
+    async fn native_copilot_account_exposes_its_three_routes_without_disclosing_its_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let document = r#"
+[realm.global.copilot]
+source = { kind = "env", env = "MY_PRIVATE_COPILOT_TOKEN" }
+options = { integration_id = "private-integration" }
+"#;
+        std::fs::write(&path, document).unwrap();
+        let accounts = accounts_at(&path).await.unwrap();
+        assert_eq!(accounts.len(), 3);
+        for route in meerkat_copilot::CopilotProviderRoute::ALL {
+            let account = accounts
+                .iter()
+                .find(|account| account.auth_binding.binding.as_str() == route.binding_id())
+                .unwrap();
+            assert_eq!(account.provider.name(), route.provider().as_str());
+            assert_eq!(account.auth_binding.realm, meerkat_core::RealmId::global());
+            assert_eq!(account.method, route.token_auth_method());
+        }
+        let response = serde_json::to_string(&accounts).unwrap();
+        assert!(!response.contains("MY_PRIVATE_COPILOT_TOKEN"));
+        assert!(!response.contains("private-integration"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), document);
     }
 
     #[tokio::test]

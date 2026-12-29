@@ -105,36 +105,27 @@ The proxy must preserve streaming responses and support the application's upload
 limits. Test actual login, logout/session expiry, streaming, and reboot recovery
 on the intended gateway before treating a deployment as accepted.
 
-## Temporary dependency follow-up
+## Native runtime compatibility
 
-The candidate uses a custom Core build based on Meerkat 0.9.14 and the
-published Meta 0.9.14 crate. Core carries the native flow observer and
-terminal-wake feature used by independent review. This also preserves mob
-schema 13 from Fugue's previous custom runtime. Read
-[native-runtime.json](native-runtime.json) for the upstream base and carried
-feature provenance (also included in each bundle's `manifest.json`),
-[Cargo.toml](../../Cargo.toml) for the selected revision and
-[Cargo.lock](../../Cargo.lock) for the resolved versions and commits. Every
-Core package, including Meta's transitive dependencies, must resolve to the same
-Core commit. The separately packaged rkat CLI uses [rkat.json](rkat.json); its
-version can differ from the embedded runtime. In this candidate it is the
-published rkat 0.9.14, used for model authentication. Do not use that stock
-CLI to open Fugue's schema 13 mob stores. Stock Core 0.9.14 and 0.9.15
-cannot open this custom state or resume its pending `MobFlowRun` observer
-continuations. Roll back with a compatible custom Fugue bundle and its complete
-matching state backup; changing only the executable is not a supported rollback.
+The [native runtime pin](native-runtime.json) records the official Meerkat Core
+and Meta 0.9.37 release. The [CLI pin](rkat.json) records the SHA-256 checksums
+from the matching upstream release for the four supported platforms.
+[Cargo.toml](../../Cargo.toml) and [Cargo.lock](../../Cargo.lock) must resolve
+the same release across direct and transitive dependencies.
+
+Use a fresh private state directory. Stock Meerkat uses mob schema 12. The
+previous custom Fugue runtime used schema 13 and stored additional observer
+and terminal notification state. The new runtime refuses those stores and
+legacy delegation flows. Preserve the original complete state and executable.
+Do not rewrite a schema number, delete a database or reuse credentials and
+queue bindings from an active installation to start a second worker.
+For rollback, restore the matching executable and full state backup together.
 
 For an installed bundle, run `meerkat-fugue build-info` and compare its commit
 and tree with `manifest.json`. Inspect the dependency files at that source
 revision, not at the repository's current default branch. PR artifacts can name
 a synthetic test-merge commit; verify its parents and tree against the intended
 change. A stable release must identify its actual tag commit.
-
-Fugue qualifies these source bindings through its own build, native recovery
-and hosted ticket-cycle checks. Upstream CI and publication do not block starting
-that qualification. Replace the temporary pins when a released pair passes the
-same checks, then verify the new lock and release manifest. A source binding or
-an upstream merge alone is not deployed acceptance.
 
 This integration candidate is not qualified for production distribution.
 Retain each candidate's CI, native recovery and bundle-installation evidence

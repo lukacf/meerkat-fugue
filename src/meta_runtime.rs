@@ -13,6 +13,11 @@ use meerkat_core::mcp_config::McpServerConfig;
 use meerkat_core::service::{CreateSessionRequest, SessionBuildOptions, SessionError};
 use meerkat_core::types::{HandlingMode, ToolDef};
 use meerkat_core::{AgentToolDispatcher, ToolCallView, ToolResult};
+use meerkat_meta::HideImplicitDelegateMembersConsoleVisibilityPolicy as NativeRosterVisibility;
+use meerkat_meta::identity_first::{
+    AgentAddressability, DisplayName, DurableAgentSpec, IdentityLifecycleState, MemberRestore,
+    MutableRosterProvider,
+};
 use meerkat_meta::{
     ConsoleFrame, ConsoleTimelineMode, ConsoleTimelineQuery, ConsoleTimelineWindowQuery,
     ConsoleVisibilityPolicy, EventQuery, MobStructuralEventEnvelope, RuntimeDecisionState,
@@ -63,6 +68,7 @@ use crate::workgraph_gate::{
 #[cfg(test)]
 use crate::tools::{LinearStateRef, MoveIssueInput};
 
+#[cfg(test)]
 const MOB_ID: &str = crate::native_mob_contract::FUGUE_MOB_ID;
 pub(crate) const KAPELLMEISTER: &str = "kapellmeister";
 const ISSUE_LEAD: &str = "issue_lead";
@@ -120,7 +126,21 @@ pub(crate) struct FugueConsoleVisibilityPolicy;
 
 impl ConsoleVisibilityPolicy for FugueConsoleVisibilityPolicy {
     fn include_implicit_delegate_members(&self) -> bool {
-        false
+        NativeRosterVisibility.include_implicit_delegate_members()
+    }
+
+    // Let Meta apply its native membership rules to both the roster and
+    // history. The trait's compatibility default would hide all child mobs.
+    fn include_nested_mob_members(&self) -> bool {
+        NativeRosterVisibility.include_nested_mob_members()
+    }
+
+    fn member_visible(&self, member: &meerkat_meta::runtime::ConsoleMember) -> bool {
+        NativeRosterVisibility.member_visible(member)
+    }
+
+    fn identity_visible(&self, record: &meerkat_meta::ConsoleIdentityRecord) -> bool {
+        NativeRosterVisibility.identity_visible(record)
     }
 
     fn frame_visible(&self, frame: &ConsoleFrame) -> bool {
@@ -273,12 +293,13 @@ pub struct MetaRuntimeRegistry {
     runtime: Arc<tokio::sync::Mutex<Option<Arc<UnifiedRuntime>>>>,
     specialists: Arc<OnceLock<Vec<RepositorySpecialist>>>,
     console: Arc<OnceLock<Arc<crate::console::ConsoleHub>>>,
-    meta_task_runtime: Arc<Mutex<Option<tokio::runtime::Runtime>>>,
     event_drain_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    kapellmeister_bootstrap: Arc<tokio::sync::Mutex<()>>,
     // Serializes native member admission/materialization and retirement. Agent
     // execution and review flows do not hold this mechanism lock.
     member_lifecycle: Arc<tokio::sync::Mutex<()>>,
+    // Starting a flow reconciles the repository roster. Concurrent starts
+    // can race the same native declaration before Core checks the run key.
+    review_launch: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     launch_pause: Arc<Mutex<Option<LaunchPause>>>,
     jobs: Arc<Mutex<BTreeMap<String, FugueMobJob>>>,
@@ -291,7 +312,7 @@ pub struct MetaRuntimeRegistry {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LaunchPauseStage {
     BeforeMembers,
-    AfterLead,
+    AfterReconcile,
     BeforeKickoff,
 }
 
@@ -444,10 +465,6 @@ impl MetaRuntimeRegistry {
             .await
             .map_err(|_| ReviewRequestError::Unavailable)?;
         let handle = runtime.mob_handle();
-        if let Some(caller) = caller {
-            self.validate_review_caller(&handle, caller, &draft.candidate)
-                .await?;
-        }
         for (role, identities) in draft.reviewers.bound_roles() {
             for identity in identities {
                 let member = handle
@@ -460,18 +477,20 @@ impl MetaRuntimeRegistry {
                 }
             }
         }
+        let launch = self.review_launch.lock().await;
+        if let Some(caller) = caller {
+            self.validate_review_caller(&handle, caller, &draft.candidate)
+                .await?;
+        }
         let store = self.review_requests();
         // Commit the current-request decision before any native admission.
-        let intent = tokio::task::spawn_blocking(move || store.reserve(draft, required))
-            .await
-            .map_err(|_| ReviewRequestError::Unavailable)??;
-        let reference = match caller {
-            Some(caller) => {
-                crate::native_review::admit_observed(&handle, &intent, required, caller.observer())
-                    .await?
-            }
-            None => crate::native_review::admit(&handle, &intent, required).await?,
-        };
+        let recipient = caller.cloned();
+        let intent =
+            tokio::task::spawn_blocking(move || store.reserve_for(draft, required, recipient))
+                .await
+                .map_err(|_| ReviewRequestError::Unavailable)??;
+        let reference = crate::native_review::admit(&handle, &intent, required).await?;
+        drop(launch);
         let store = self.review_requests();
         tokio::task::spawn_blocking(move || {
             store.require_current(&intent)?;
@@ -635,9 +654,14 @@ impl MetaRuntimeRegistry {
         if current.is_some() {
             return Err("repository runtime is already attached".into());
         }
+        verify_coordinator(&runtime).await?;
+        Self::verify_repository_links(&runtime, binding, &specialists).await?;
         self.specialists
             .set(specialists)
             .map_err(|_| "repository specialists are already attached")?;
+        if self.reviews_enabled() {
+            crate::native_review::recover_notifications(&runtime, self.review_requests()).await?;
+        }
         *current = Some(runtime);
         Ok(())
     }
@@ -683,10 +707,9 @@ impl MetaRuntimeRegistry {
             runtime: Arc::new(tokio::sync::Mutex::new(None)),
             specialists: Arc::new(OnceLock::new()),
             console: Arc::new(OnceLock::new()),
-            meta_task_runtime: Arc::new(Mutex::new(None)),
             event_drain_task: Arc::new(Mutex::new(None)),
-            kapellmeister_bootstrap: Arc::new(tokio::sync::Mutex::new(())),
             member_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
+            review_launch: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             launch_pause: Arc::new(Mutex::new(None)),
             jobs: Arc::new(Mutex::new(BTreeMap::new())),
@@ -734,12 +757,6 @@ impl MetaRuntimeRegistry {
         self.independent_review.enabled || self.final_review.enabled
     }
 
-    fn review_runtime_config(&self) -> IndependentReviewConfig {
-        let mut config = self.independent_review.clone();
-        config.enabled = self.reviews_enabled();
-        config
-    }
-
     fn configured_review_count(
         &self,
         reviewers: &meerkat_mob::FlowRoleTargets,
@@ -757,75 +774,56 @@ impl MetaRuntimeRegistry {
     }
 
     pub async fn bootstrap_repo_kapellmeister(&self) -> Result<(), String> {
-        let _bootstrap_guard = self.kapellmeister_bootstrap.lock().await;
         let runtime = self.runtime().await?;
-        self.ensure_repo_kapellmeister_member(&runtime).await?;
-        self.wire_repository_members(&runtime).await
-    }
-
-    async fn ensure_repo_kapellmeister_member(
-        &self,
-        runtime: &UnifiedRuntime,
-    ) -> Result<(), String> {
-        ensure_member(
-            runtime,
-            KAPELLMEISTER,
-            KAPELLMEISTER,
-            Some("You are the repo-scoped Fugue Kapellmeister. Startup rule: do not inspect Linear, call tools, send peer messages, start issue mobs, mutate lifecycle lanes, or infer work from this initial autonomous wake. Reply briefly that you are idle and waiting for explicit Fugue host signals, issue-lead messages, or operator messages. When a Fugue host signal arrives, treat that signal payload as the task context and then coordinate through the provided tools one call at a time."),
-            BTreeMap::from([
-                ("role".to_string(), KAPELLMEISTER.to_string()),
-                ("display_name".to_string(), "Queue coordinator".to_string()),
-            ]),
-            None,
-            None,
-            self.meerkat.auth_binding.as_ref(),
-        )
-        .await
-    }
-
-    pub(crate) async fn wire_repository_members(
-        &self,
-        runtime: &UnifiedRuntime,
-    ) -> Result<(), String> {
+        verify_coordinator(&runtime).await?;
         let Some(binding) = self.repository_binding() else {
             return Ok(());
         };
+        let specialists = self
+            .specialists
+            .get()
+            .ok_or("queue is missing its repository specialist directory")?;
+        Self::verify_repository_links(&runtime, binding, specialists).await
+    }
+
+    async fn verify_repository_links(
+        runtime: &UnifiedRuntime,
+        binding: &crate::config::RepositoryRuntimeBinding,
+        specialists: &[RepositorySpecialist],
+    ) -> Result<(), String> {
         let authority = runtime
             .identity_runtime()
             .ok_or("repository identity runtime is missing")?;
-        let identities = self
-            .specialists
-            .get()
-            .into_iter()
-            .flatten()
-            .map(|specialist| specialist.identity.clone())
-            .chain(std::iter::once(format!(
-                "{}:representative",
-                binding.repository
-            )));
-        for identity in identities {
-            let identity = meerkat_meta::identity_first::AgentIdentity::parse(&identity)
+        let handle = runtime.mob_handle();
+        let coordinator = AgentIdentity::from(KAPELLMEISTER);
+        let representative = format!("{}:representative", binding.repository);
+        let peers = specialists
+            .iter()
+            .map(|peer| (peer.identity.as_str(), peer.profile.as_str()))
+            .chain(std::iter::once((representative.as_str(), "representative")));
+        for (name, profile) in peers {
+            let identity = meerkat_meta::identity_first::AgentIdentity::parse(name)
                 .map_err(|error| error.to_string())?;
             let status = authority
                 .status(&identity)
                 .await
                 .map_err(|error| error.to_string())?;
-            if status.agent_runtime_id.is_none() {
-                return Err(format!("specialist {identity} is unavailable"));
+            if status.state != IdentityLifecycleState::Active
+                || status.agent_runtime_id.is_none()
+                || status.roster_listing_superseded
+                || status.profile.as_ref().map(ProfileName::as_str) != Some(profile)
+            {
+                return Err(format!("repository peer {identity} is unavailable"));
             }
-        }
-        // One repository is one communication group. Reconcile the native
-        // roster on bootstrap as well as admission so existing installations
-        // gain missing links without replacing members or their sessions.
-        let members = runtime.mob_handle().list_members().await;
-        for (index, member) in members.iter().enumerate() {
-            for peer in &members[index + 1..] {
-                wire_pair(
-                    runtime,
-                    member.agent_identity.as_str(),
-                    peer.agent_identity.as_str(),
-                )
-                .await?;
+            // The native member ID may differ from the public identity.
+            let peer = status.member_id.ok_or_else(|| {
+                format!("repository peer {identity} has no native member binding")
+            })?;
+            if !handle
+                .member_can_message(&coordinator, &peer.into())
+                .map_err(|error| error.to_string())?
+            {
+                return Err(format!("queue coordinator cannot reach {identity}"));
             }
         }
         Ok(())
@@ -860,10 +858,7 @@ impl MetaRuntimeRegistry {
     ) -> Result<meerkat_contracts::WireContinuationReceipt, String> {
         self.validate_host_signal_scope(scope)?;
         let runtime = self.runtime().await?;
-        {
-            let _bootstrap_guard = self.kapellmeister_bootstrap.lock().await;
-            self.ensure_repo_kapellmeister_member(&runtime).await?;
-        }
+        verify_coordinator(&runtime).await?;
         let handle = runtime.mob_handle();
         if handle.mob_id().as_str() != scope.mob_id {
             return Err("host signal mob does not match the active native owner".into());
@@ -871,14 +866,13 @@ impl MetaRuntimeRegistry {
         let mode = match signal.envelope.mode {
             crate::host_signal_journal::SignalHandlingMode::Steer => HandlingMode::Steer,
         };
-        // This is the public native admission door also used by Meta's keyed
-        // identity sender. Use the original spawn identity for this Core member.
-        // Native continuation service owns admission, replay and lifecycle.
+        // Only the host can address a declared member through this door.
+        // The native continuation ledger retains the key across restarts.
         runtime
             .mob_runtime()
             .agent_mob_mcp_state()
             .ok_or("native member continuation service is unavailable")?
-            .mob_member_send_keyed(
+            .mob_member_send_keyed_as_host(
                 handle.mob_id(),
                 AgentIdentity::from(scope.member.as_str()),
                 signal.envelope.content.clone().into(),
@@ -1000,45 +994,32 @@ impl MetaRuntimeRegistry {
     }
 
     async fn runtime(&self) -> Result<Arc<UnifiedRuntime>, String> {
-        self.ensure_tracker_binding()?;
         let mut guard = self.runtime.lock().await;
         if self.stopping.load(Ordering::Acquire) {
             return Err("Fugue runtime is shutting down".to_string());
         }
         if let Some(runtime) = guard.as_ref() {
+            self.ensure_tracker_binding()?;
             return Ok(runtime.clone());
         }
 
         if self.repository_binding().is_some() {
             return Err("Repository formation has not attached its shared mob yet".into());
         }
-        let definition = self.mob_definition()?;
         let state_path = self.state_path();
-        let (runtime, meta_task_runtime) = build_unified_runtime(
-            definition,
-            state_path,
-            self.templates
-                .values()
-                .flat_map(|template| template.members.iter())
-                .map(|member| (member.profile.clone(), member.agent.clone()))
-                .collect(),
-            self.meerkat.auth_binding.clone(),
-            self.meerkat.max_sessions,
-            self.review_runtime_config(),
-            self.repo_mcp_servers.clone(),
-            self.tracker.clone(),
-            self.host_signal_binding.clone(),
-            self.review_admission.clone(),
-            self.host_api_url.clone(),
-            self.host_api_auth.clone(),
-        )?;
-        let runtime = Arc::new(runtime);
-        if let Some(task_runtime) = meta_task_runtime {
-            self.meta_task_runtime
-                .lock()
-                .map_err(|_| "Meta task runtime lock is poisoned".to_string())?
-                .replace(task_runtime);
-        }
+        crate::colony::preflight(&state_path)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        self.ensure_tracker_binding()?;
+        let runtime = Arc::new(
+            Box::pin(build_unified_runtime(
+                self.mob_definition()?,
+                state_path,
+                self.meerkat.max_sessions,
+                self.repository_session_hook()?,
+            ))
+            .await?,
+        );
         self.event_drain_task
             .lock()
             .map_err(|_| "Meta event drain task lock is poisoned".to_string())?
@@ -2011,97 +1992,131 @@ fn fugue_host_api_client() -> Result<reqwest::Client, String> {
         .map_err(|error| format!("build Fugue host API HTTP client: {error}"))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "explicit host composition boundary"
-)]
-fn build_unified_runtime(
+pub(crate) fn coordinator_spec() -> Result<DurableAgentSpec, String> {
+    let display_name = "Queue coordinator";
+    Ok(DurableAgentSpec {
+        identity: meerkat_meta::identity_first::AgentIdentity::parse(KAPELLMEISTER)
+            .map_err(|error| error.to_string())?,
+        profile: KAPELLMEISTER.into(),
+        addressability: AgentAddressability::Addressable,
+        display_name: Some(DisplayName::parse(display_name).map_err(|error| error.to_string())?),
+        labels: BTreeMap::from([
+            ("role".into(), KAPELLMEISTER.into()),
+            ("display_name".into(), display_name.into()),
+        ]),
+        context: None,
+        additional_instructions: vec![
+            "You are the repository's Fugue Kapellmeister. Coordinate issue intake, issue leads and repository review on explicit Fugue host signals, issue-lead messages or operator requests. Treat each host signal as the task context. Work through the provided tools one call at a time.".into()
+        ],
+        // Turn-driven members wake on peer and host messages without a
+        // synthetic first turn merely for opening the repository.
+        runtime_mode_override: Some(MobRuntimeMode::TurnDriven),
+        initial_message: None,
+        backend: None,
+        binding: None,
+        placement: None,
+    })
+}
+
+async fn verify_coordinator(runtime: &UnifiedRuntime) -> Result<(), String> {
+    let entry = runtime
+        .mob_handle()
+        .identity_entry(&AgentIdentity::from(KAPELLMEISTER))
+        .map_err(|error| error.to_string())?;
+    if !matches!(entry, meerkat_mob::IdentityEntryRead::Entry(entry)
+        if entry.origin == meerkat_mob::IdentityEntryOrigin::Declared)
+    {
+        return Err("queue coordinator is missing its declared roster entry".into());
+    }
+    let authority = runtime
+        .identity_runtime()
+        .ok_or("missing queue identity runtime")?;
+    let identity = meerkat_meta::identity_first::AgentIdentity::parse(KAPELLMEISTER)
+        .map_err(|error| error.to_string())?;
+    let status = authority
+        .status(&identity)
+        .await
+        .map_err(|error| error.to_string())?;
+    if status.state != IdentityLifecycleState::Active
+        || status.member_id.as_deref() != Some(KAPELLMEISTER)
+        || status.profile.as_ref().map(ProfileName::as_str) != Some(KAPELLMEISTER)
+        || status.roster_listing_superseded
+        || status.session_id.is_none()
+    {
+        return Err(format!(
+            "declared queue coordinator is unavailable: {:?}",
+            status.state
+        ));
+    }
+    Ok(())
+}
+
+async fn build_unified_runtime(
     definition: MobDefinition,
     state_path: PathBuf,
-    agent_profiles: BTreeMap<String, NativeAgentProfile>,
-    default_auth_binding: Option<meerkat_core::AuthBindingRef>,
     max_sessions: usize,
-    independent_review: IndependentReviewConfig,
-    servers: BTreeMap<String, NativeMcpServerConfig>,
-    tracker: TrackerConfig,
-    host_signal_binding: Option<HostSignalBinding>,
-    review_admission: Option<tokio::sync::mpsc::Sender<crate::orchestrator::InternalMessage>>,
-    host_api_url: Option<String>,
-    host_api_auth: Option<MetaConsoleBasicAuthConfig>,
-) -> Result<(UnifiedRuntime, Option<tokio::runtime::Runtime>), String> {
-    let build = move || async move {
-        let github_repo = github_repo_from_mcp_servers(&servers)?;
-        let review_handoff_states = review_handoff_states_from_mcp_servers(&servers);
-        let action_states = action_states_from_mcp_servers(&servers);
-        let workgraph_gate = WorkGraphTerminalGate::new(
-            state_path.join("workgraph.sqlite3"),
-            tracker.terminal_states.clone(),
-            workgraph_blocked_states_from_mcp_servers(&servers),
-        );
-        std::fs::create_dir_all(&state_path)
-            .map_err(|error| format!("create Meta state directory: {error}"))?;
-        let (mob_storage, provenance) =
-            meerkat_meta::mob_composition_manifest::persistent_mob_storage(
-                state_path.join("mob.sqlite3"),
-            )
-            .map_err(|error| format!("open durable Fugue mob: {error}"))?;
-        if let Some(previous) = mob_storage
-            .created_definition_snapshot()
+    hook: Arc<dyn SessionHook>,
+) -> Result<UnifiedRuntime, String> {
+    std::fs::create_dir_all(&state_path)
+        .map_err(|error| format!("create Meta state directory: {error}"))?;
+    let (mob_storage, provenance) = meerkat_meta::mob_composition_manifest::persistent_mob_storage(
+        state_path.join("mob.sqlite3"),
+    )
+    .map_err(|error| format!("open durable Fugue mob: {error}"))?;
+    if let Some(previous) = mob_storage
+        .created_definition_snapshot()
+        .await
+        .map_err(|error| format!("read durable Fugue definition: {error}"))?
+        && let Some(migrated) = migrate_duplicate_jira_mcp(previous.definition(), &definition)
+    {
+        mob_storage
+            .update_definition(previous.epoch(), migrated)
             .await
-            .map_err(|error| format!("read durable Fugue definition: {error}"))?
-            && let Some(migrated) = migrate_duplicate_jira_mcp(previous.definition(), &definition)
-        {
-            mob_storage
-                .update_definition(previous.epoch(), migrated)
-                .await
-                .map_err(|error| format!("remove duplicate Jira MCP registration: {error}"))?;
-        }
-        let builder = UnifiedRuntime::builder()
-            .definition(definition)
-            .mob_storage(mob_storage, provenance)
-            .persistent_state(state_path)
-            .require_incremental_session_persistence(true)
-            .session_hook(Arc::new(FugueDirectToolSessionHook {
-                connections: None,
-                mob_id: MOB_ID.to_owned(),
-                agent_profiles,
-                default_auth_binding,
-                review_orchestrator_profile: independent_review.orchestrator_profile,
-                independent_review_enabled: independent_review.enabled,
-                tracker,
-                host_signal_binding,
-                review_admission,
-                host_api_url,
-                host_api_auth,
-                github_repo,
-                review_handoff_states,
-                action_states,
-                workgraph_gate,
-            }))
-            .timeout(Duration::from_secs(30))
-            .max_sessions(max_sessions);
-        #[cfg(test)]
-        let builder = builder.default_llm_client(tests::runtime_test_llm_client());
-        builder
-            .build()
-            .await
-            .map_err(|err| format!("bootstrap Meta runtime: {err}"))
-    };
-    let handle = tokio::runtime::Handle::try_current()
-        .map_err(|_| "Meta runtime build requires a Tokio runtime".to_string())?;
-    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-        return tokio::task::block_in_place(|| handle.block_on(build()))
-            .map(|runtime| (runtime, None));
+            .map_err(|error| format!("remove duplicate Jira MCP registration: {error}"))?;
     }
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_stack_size(16 * 1024 * 1024)
-        .enable_all()
-        .build()
-        .map_err(|err| format!("create Meta task runtime: {err}"))?;
-    let unified = runtime.block_on(build())?;
-    Ok((unified, Some(runtime)))
+    let builder = UnifiedRuntime::builder()
+        .definition(definition)
+        .mob_storage(mob_storage, provenance)
+        .persistent_state(&state_path)
+        .continuity_from_state_dir(&state_path)
+        .await
+        .map_err(|error| format!("open queue identity continuity: {error}"))?
+        .roster_provider(Arc::new(MutableRosterProvider::new(vec![
+            coordinator_spec()?,
+        ])))
+        .member_restore(MemberRestore::OnDemandVerified)
+        .require_incremental_session_persistence(true)
+        .session_hook(hook)
+        .timeout(Duration::from_secs(30))
+        .max_sessions(max_sessions);
+    #[cfg(test)]
+    let builder = builder.default_llm_client(tests::runtime_test_llm_client());
+    let runtime = Box::pin(builder.build())
+        .await
+        .map_err(|err| format!("bootstrap Meta runtime: {err}"))?;
+    let readiness = async {
+        let authority = runtime
+            .identity_runtime()
+            .ok_or("missing queue identity runtime")?;
+        let (bootstrap, timed_out) = authority
+            .wait_identity_bootstrap_terminal(Duration::from_secs(30))
+            .await;
+        if timed_out || !bootstrap.ready {
+            return Err(format!(
+                "queue identity bootstrap failed (timed_out={timed_out}): {bootstrap:?}"
+            ));
+        }
+        verify_coordinator(&runtime).await
+    }
+    .await;
+    if let Err(error) = readiness {
+        let report = runtime.shutdown().await;
+        if !report.cleanup_completed() && !report.cleanup_retained_until_process_exit() {
+            return Err(format!("{error}. Meta shutdown incomplete: {report:?}"));
+        }
+        return Err(error);
+    }
+    Ok(runtime)
 }
 
 /// Upgrade only the host-owned duplicate adapter registration. Unrelated
@@ -3080,15 +3095,19 @@ impl MetaRuntimeNativeMobExecutionHost {
         run_id: MobRunId,
         lifecycle: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), String> {
-        // Native send waits for bounded input acceptance, not the agent turn.
-        // Keep the identity stable through that admission so an old kickoff
-        // cannot be delivered to a replacement created by a concurrent launch.
+        // Reconcile the whole assignment before admitting its single first
+        // input. The native ledger binds that input to this incarnation.
         let result = async {
-            let runtime = self.materialize_plan_async(&plan, &run_id).await?;
-            let issue = issue_key(&plan.input.issue);
-            let issue_lead = native_member_identity(&issue, ISSUE_LEAD);
-            self.deliver_issue_lead_task(&runtime, &plan, &run_id, &issue, &issue_lead)
-                .await
+            let (target, content) = assignment_for_plan(
+                &plan,
+                &self.registry.independent_review.orchestrator_profile,
+            )?;
+            let runtime = self.materialize_plan_async(&plan).await?;
+            #[cfg(test)]
+            self.pause_launch_for_test(LaunchPauseStage::BeforeKickoff)
+                .await;
+            deliver_assignment(&runtime, target, content, &run_id).await?;
+            self.set_run_status(&run_id, MobRunStatus::Running)
         }
         .await;
         if let Err(message) = &result {
@@ -3115,30 +3134,34 @@ impl MetaRuntimeNativeMobExecutionHost {
     async fn materialize_plan_async(
         &self,
         plan: &NativeMobLaunchPlan,
-        run_id: &MobRunId,
     ) -> Result<Arc<UnifiedRuntime>, String> {
         #[cfg(test)]
         self.pause_launch_for_test(LaunchPauseStage::BeforeMembers)
             .await;
         self.registry.bootstrap_repo_kapellmeister().await?;
         let runtime = self.registry.runtime().await?;
+        let handle = runtime.mob_handle();
         let issue = issue_key(&plan.input.issue);
-        let issue_lead = native_member_identity(&issue, ISSUE_LEAD);
-        ensure_member(
-            &runtime,
+        let lead = native_member_identity(&issue, ISSUE_LEAD);
+        // A retained member may coordinate a later review of a different
+        // head. Keep the PR-specific charter on the keyed input alone.
+        let instructions = if is_review_plan(plan) {
+            None
+        } else {
+            plan.input.instructions.as_deref()
+        };
+        let mut desired = Vec::with_capacity(1 + plan.template.members.len());
+        desired.push(issue_member_spec(
             ISSUE_LEAD,
-            &issue_lead,
-            None,
+            &lead,
             member_labels(&issue, ISSUE_LEAD),
-            Some(
-                self.registry
-                    .repository_collaboration_prompt(issue_lead_prompt_for_tracker(
-                        &issue,
-                        plan.input.instructions.as_deref(),
-                        &self.registry.tracker,
-                        plan.template.linear_projection.as_ref(),
-                    )),
-            ),
+            self.registry
+                .repository_collaboration_prompt(issue_lead_prompt_for_tracker(
+                    &issue,
+                    instructions,
+                    &self.registry.tracker,
+                    plan.template.linear_projection.as_ref(),
+                )),
             plan.input.worktree_path.as_deref(),
             plan.template
                 .members
@@ -3146,89 +3169,100 @@ impl MetaRuntimeNativeMobExecutionHost {
                 .find(|member| is_issue_lead_member(member))
                 .and_then(|member| member.agent.auth_binding.as_ref())
                 .or(self.registry.meerkat.auth_binding.as_ref()),
-        )
-        .await?;
-        #[cfg(test)]
-        self.pause_launch_for_test(LaunchPauseStage::AfterLead)
-            .await;
-        wire_pair(&runtime, KAPELLMEISTER, &issue_lead).await?;
-        self.registry.wire_repository_members(&runtime).await?;
-
+        ));
         for member in plan
             .template
             .members
             .iter()
             .filter(|member| !is_issue_lead_member(member))
         {
-            let identity = native_member_identity(&issue, &member.name);
-            let initial_message = member_initial_message_for_plan(plan, &member.name);
-            ensure_member(
-                &runtime,
+            desired.push(issue_member_spec(
                 &member.profile,
-                &identity,
-                initial_message.as_deref(),
+                &native_member_identity(&issue, &member.name),
                 member_labels(&issue, &member.name),
-                Some(
-                    self.registry
-                        .repository_collaboration_prompt(worker_prompt_with_lane(
-                            &issue,
-                            &member.name,
-                            plan.input.instructions.as_deref(),
-                            running_lane(
-                                &self.registry.tracker,
-                                plan.template.linear_projection.as_ref(),
-                            ),
-                        )),
-                ),
+                self.registry
+                    .repository_collaboration_prompt(worker_prompt_with_lane(
+                        &issue,
+                        &member.name,
+                        instructions,
+                        running_lane(
+                            &self.registry.tracker,
+                            plan.template.linear_projection.as_ref(),
+                        ),
+                    )),
                 plan.input.worktree_path.as_deref(),
                 member
                     .agent
                     .auth_binding
                     .as_ref()
                     .or(self.registry.meerkat.auth_binding.as_ref()),
-            )
-            .await?;
-            wire_pair(&runtime, &issue_lead, &identity).await?;
-            self.registry.wire_repository_members(&runtime).await?;
+            ));
         }
-        wire_template_members(&runtime, &issue, &plan.template).await?;
-        self.set_run_status(run_id, MobRunStatus::Running)?;
-        Ok(runtime)
-    }
 
-    async fn deliver_issue_lead_task(
-        &self,
-        runtime: &UnifiedRuntime,
-        plan: &NativeMobLaunchPlan,
-        run_id: &MobRunId,
-        issue: &str,
-        issue_lead: &str,
-    ) -> Result<(), String> {
-        #[cfg(test)]
-        self.pause_launch_for_test(LaunchPauseStage::BeforeKickoff)
-            .await;
-        match tokio::time::timeout(
-            Duration::from_secs(15),
-            runtime
-                .mob_handle()
-                .member(&AgentIdentity::from(issue_lead))
-                .await
-                .map_err(|err| format!("resolve issue lead: {err}"))?
-                .send(issue_lead_task(plan), HandlingMode::Steer),
-        )
-        .await
-        {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => return Err(format!("issue lead task delivery failed: {err}")),
-            Err(_) => {
-                warn!(
-                    run_id = %run_id.0,
-                    issue = %issue,
-                    "issue lead task delivery still pending after 15s"
-                );
+        // A reconcile describes this issue only. Other tickets, the permanent
+        // roster and any members they created must survive this admission.
+        let mut roles = BTreeMap::new();
+        for spec in &desired {
+            if roles
+                .insert(spec.identity.clone(), spec.role_name.clone())
+                .is_some()
+            {
+                return Err(format!("duplicate issue identity {}", spec.identity));
             }
         }
-        Ok(())
+        let report = handle
+            .reconcile(
+                desired,
+                meerkat_mob::runtime::ReconcileOptions {
+                    retire_stale: false,
+                },
+            )
+            .await
+            .map_err(|error| format!("reconcile Meta members for {issue}: {error}"))?;
+        if let Some(failure) = report.failures.first() {
+            return Err(format!(
+                "reconcile Meta member {} for {issue}: {} ({} failures)",
+                failure.agent_identity,
+                failure.error,
+                report.failures.len()
+            ));
+        }
+        if !report.retained.is_empty() {
+            let active = handle
+                .list_members_matching(meerkat_mob::runtime::MemberFilter {
+                    labels: BTreeMap::from([("issue".into(), issue.clone())]),
+                    status: Some(meerkat_mob::MobMemberStatus::Active),
+                    role: None,
+                })
+                .await
+                .map_err(|error| format!("read retained Meta members for {issue}: {error}"))?;
+            for retained in &report.retained {
+                if !active.iter().any(|existing| {
+                    existing.agent_identity == *retained
+                        && roles.get(retained) == Some(&existing.role)
+                }) {
+                    return Err(format!(
+                        "incompatible retained Meta member {retained} for {issue}"
+                    ));
+                }
+            }
+        }
+        #[cfg(test)]
+        self.pause_launch_for_test(LaunchPauseStage::AfterReconcile)
+            .await;
+
+        // Repository teams already have declarative role wiring. A standalone
+        // queue must scope its links to this issue, even for shared profiles.
+        if self.registry.repository_binding().is_none() {
+            let lead = AgentIdentity::from(lead);
+            let workers = roles.keys().filter(|identity| **identity != lead);
+            let edges: Vec<_> = issue_edges(&lead, workers, plan.template.flow).collect();
+            handle
+                .wire_members_batch(edges)
+                .await
+                .map_err(|error| format!("connect Meta members for {issue}: {error}"))?;
+        }
+        Ok(runtime)
     }
 
     fn set_launch_failure(&self, run_id: &MobRunId, message: String) -> Result<(), String> {
@@ -3906,31 +3940,20 @@ fn workgraph_blocked_states_from_mcp_servers(
     states_from_linear_mcp_env(servers, WORKGRAPH_BLOCKED_STATES_ENV)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "explicit host composition boundary"
-)]
-async fn ensure_member(
-    runtime: &UnifiedRuntime,
+fn issue_member_spec(
     profile: &str,
     identity: &str,
-    initial_message: Option<&str>,
     labels: BTreeMap<String, String>,
-    additional_instructions: Option<String>,
+    instructions: String,
     worktree_path: Option<&str>,
     auth_binding: Option<&meerkat_core::AuthBindingRef>,
-) -> Result<(), String> {
-    let mut spec = SpawnMemberSpec::new(ProfileName::from(profile), AgentIdentity::from(identity))
-        .with_runtime_mode(MobRuntimeMode::AutonomousHost)
-        .with_labels(labels);
+) -> SpawnMemberSpec {
+    let mut spec = SpawnMemberSpec::host_root(profile, identity)
+        .with_runtime_mode(MobRuntimeMode::TurnDriven)
+        .with_labels(labels)
+        .with_additional_instructions(vec![instructions]);
     if let Some(binding) = auth_binding {
         spec = spec.with_auth_binding(binding.clone());
-    }
-    if let Some(message) = initial_message {
-        spec = spec.with_initial_message(message.to_string());
-    }
-    if let Some(instructions) = additional_instructions {
-        spec.additional_instructions = Some(vec![instructions]);
     }
     if let Some(worktree_path) = worktree_path.map(str::trim).filter(|path| !path.is_empty()) {
         spec = spec.with_context(json!({
@@ -3942,66 +3965,31 @@ async fn ensure_member(
         env.insert("FUGUE_WORKTREE_PATH".to_string(), worktree_path.to_string());
         spec = spec.with_shell_env(env);
     }
-    runtime
-        .mob_handle()
-        .ensure_member(spec)
-        .await
-        .map_err(|err| format!("ensure Meta member {identity}: {err}"))?;
-    Ok(())
+    spec
 }
 
-async fn wire_pair(runtime: &UnifiedRuntime, a: &str, b: &str) -> Result<(), String> {
-    let handle = runtime.mob_handle();
-    wire_one_with_retry(&handle, a, b).await?;
-    wire_one_with_retry(&handle, b, a).await?;
-    Ok(())
-}
-
-async fn wire_one_with_retry(handle: &MobHandle, from: &str, to: &str) -> Result<(), String> {
-    let mut last_error = None;
-    for _ in 0..10 {
-        match handle
-            .wire(AgentIdentity::from(from), AgentIdentity::from(to))
-            .await
-        {
-            Ok(()) => return Ok(()),
-            Err(err) if err.to_string().contains("peer not found") => {
-                last_error = Some(err.to_string());
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(err) => return Err(format!("wire {from} -> {to}: {err}")),
-        }
-    }
-    Err(format!(
-        "wire {from} -> {to}: {}",
-        last_error.unwrap_or_else(|| "peer was not visible after retry".to_string())
-    ))
-}
-
-async fn wire_template_members(
-    runtime: &UnifiedRuntime,
-    issue: &str,
-    template: &MaterializedMobTemplate,
-) -> Result<(), String> {
-    if !matches!(
-        template.flow,
+fn issue_edges<'a>(
+    lead: &'a AgentIdentity,
+    workers: impl Iterator<Item = &'a AgentIdentity> + Clone + 'a,
+    flow: Option<NativeMobFlow>,
+) -> impl Iterator<Item = (AgentIdentity, AgentIdentity)> + 'a {
+    let peer_review = matches!(
+        flow,
         Some(NativeMobFlow::PlannerCoderReviewer | NativeMobFlow::PlannerCoderReviewerRework)
             | None
-    ) {
-        return Ok(());
-    }
-    let members = template
-        .members
-        .iter()
-        .filter(|member| !is_issue_lead_member(member))
-        .map(|member| native_member_identity(issue, &member.name))
-        .collect::<Vec<_>>();
-    for i in 0..members.len() {
-        for j in (i + 1)..members.len() {
-            wire_pair(runtime, &members[i], &members[j]).await?;
-        }
-    }
-    Ok(())
+    );
+    std::iter::once((AgentIdentity::from(KAPELLMEISTER), lead.clone()))
+        .chain(
+            workers
+                .clone()
+                .map(move |worker| (lead.clone(), worker.clone())),
+        )
+        .chain(workers.clone().flat_map(move |worker| {
+            workers
+                .clone()
+                .filter(move |peer| peer_review && *peer > worker)
+                .map(move |peer| (worker.clone(), peer.clone()))
+        }))
 }
 
 fn is_issue_lead_member(member: &crate::config::MaterializedMobMember) -> bool {
@@ -4102,21 +4090,113 @@ fn issue_lead_task(plan: &NativeMobLaunchPlan) -> String {
     )
 }
 
-fn member_initial_message_for_plan(plan: &NativeMobLaunchPlan, member: &str) -> Option<String> {
-    if !plan.input.template_id.0.starts_with("final-pr-gate-") {
-        return None;
+fn is_review_plan(plan: &NativeMobLaunchPlan) -> bool {
+    let template = &plan.input.template_id.0;
+    template == "independent_review" || template.starts_with("final-pr-gate-")
+}
+
+/// Route the verified review assignment to the review coordinator directly.
+/// A development lead may share an issue with that review, but never acquires
+/// its independent review authority or a second copy of the task.
+fn assignment_for_plan(
+    plan: &NativeMobLaunchPlan,
+    review_profile: &str,
+) -> Result<(AgentIdentity, String), String> {
+    let issue = issue_key(&plan.input.issue);
+    if !is_review_plan(plan) {
+        return Ok((
+            native_member_identity(&issue, ISSUE_LEAD).into(),
+            issue_lead_task(plan),
+        ));
     }
-    Some(format!(
-        "Start repo-level final review coordination now.\n\nIssue: {}\nCoordinator: {}\nWorkspace: {}\nTemplate: {}\n\nSelect existing specialists, admit native review, then call fugue_complete_final_pr_gate with native run references. Do not merge directly.\n\n{}",
-        issue_key(&plan.input.issue),
-        member,
+    let member = plan
+        .template
+        .members
+        .iter()
+        .find(|member| member.name == "review_orchestrator" && member.profile == review_profile)
+        .ok_or("the review assignment is missing its configured coordinator")?;
+    let completion = if plan.input.template_id.0.starts_with("final-pr-gate-") {
+        "fugue_complete_final_pr_gate"
+    } else {
+        "fugue_complete_independent_review"
+    };
+    let mut content = format!(
+        "Start repository review coordination now.\n\nIssue: {issue}\nCoordinator: {}\nWorkspace: {}\nTemplate: {}\n\nSelect existing specialists and admit native review. Wait for the host to report that every selected run is terminal before calling {completion} with the original native run references. Do not merge directly.\n\n{}",
+        member.name,
         plan.input
             .worktree_path
             .as_deref()
             .unwrap_or("<unknown workspace>"),
         plan.input.template_id.0,
         plan.input.instructions.as_deref().unwrap_or_default()
-    ))
+    );
+    // A retained coordinator can receive another review of the same issue.
+    // Its new assignment carries the current charter, including the PR head.
+    for instruction in member.agent.additional_instructions.iter().flatten() {
+        content.push_str("\n\n");
+        content.push_str(instruction);
+    }
+    Ok((native_member_identity(&issue, &member.name).into(), content))
+}
+
+async fn deliver_assignment(
+    runtime: &UnifiedRuntime,
+    target: AgentIdentity,
+    content: String,
+    run_id: &MobRunId,
+) -> Result<(), String> {
+    use meerkat_contracts::WireContinuationStatus;
+    use sha2::{Digest, Sha256};
+    let key = format!("fugue-assignment-{:x}", Sha256::digest(run_id.0.as_bytes()));
+    let handle = runtime.mob_handle();
+    let service = runtime
+        .mob_runtime()
+        .agent_mob_mcp_state()
+        .ok_or("native member continuation service is unavailable")?;
+    let receipt = tokio::time::timeout(
+        Duration::from_secs(15),
+        service.mob_member_send_keyed_as_host(
+            handle.mob_id(),
+            target.clone(),
+            content.into(),
+            HandlingMode::Steer,
+            &key,
+        ),
+    )
+    .await
+    .map_err(|_| "native assignment admission unknown after 15s. Retry with the same request key")?
+    .map_err(|error| format!("deliver native assignment: {error}"))?;
+    match receipt.status {
+        // Pending is already durable. Core owns the eventual delivery and
+        // fences the target incarnation even across a process restart.
+        WireContinuationStatus::Pending => Ok(()),
+        WireContinuationStatus::Admitted {
+            session_id,
+            input_id,
+        } => {
+            // Replaying a key after a respawn returns the original receipt.
+            // It cannot make the replacement member responsible for this job.
+            let member = handle
+                .get_member(&target)
+                .await
+                .map_err(|error| format!("verify assignment target {target}: {error}"))?
+                .ok_or_else(|| format!("assignment target {target} disappeared"))?;
+            if input_id.is_empty()
+                || member
+                    .bridge_session_id()
+                    .is_none_or(|session| session.to_string() != session_id)
+            {
+                return Err(format!(
+                    "native assignment has no current input for {target}"
+                ));
+            }
+            Ok(())
+        }
+        WireContinuationStatus::Stranded => Err("native assignment target was replaced".into()),
+        WireContinuationStatus::Refused { reason } => {
+            Err(format!("native assignment refused: {reason}"))
+        }
+    }
 }
 
 fn ok(output: FugueToolOutput) -> FugueToolResult {
@@ -4419,6 +4499,7 @@ pub(crate) mod tests {
             timestamp_ms: 1,
             runtime_key: "fugue".to_string(),
             identity: "LUC-650/issue_lead".to_string(),
+            mob_id: None,
             conversation_id: Some("LUC-650/issue_lead".to_string()),
             session_id: None,
             kind: kind.to_string(),
@@ -4437,6 +4518,45 @@ pub(crate) mod tests {
             run_id: None,
             parent_frame_id: None,
             caused_by_frame_id: None,
+        }
+    }
+
+    #[test]
+    fn fugue_console_lists_nested_specialists_but_hides_implicit_delegates() {
+        let policy = FugueConsoleVisibilityPolicy;
+        assert!(policy.include_nested_mob_members());
+        assert!(!policy.include_implicit_delegate_members());
+        for (role, visible) in [("reviewer", true), ("delegate", false)] {
+            let labels = BTreeMap::from([
+                ("source_mob_id".into(), "review".into()),
+                ("role".into(), role.to_owned()),
+            ]);
+            let member = meerkat_meta::runtime::ConsoleMember {
+                agent_identity: "worker".into(),
+                role: role.into(),
+                state: "active".into(),
+                model_capabilities: Default::default(),
+                runtime_mode: None,
+                session_id: None,
+                wired_to: Vec::new(),
+                labels: labels.clone(),
+                progress: None,
+            };
+            let record = meerkat_meta::ConsoleIdentityRecord {
+                identity: "worker".into(),
+                display_name: "Worker".into(),
+                runtime_key: "repo".into(),
+                runtime_member_id: "worker".into(),
+                session_id: None,
+                member_id: None,
+                visibility: meerkat_meta::ConsoleVisibility::Addressable,
+                addressable: true,
+                health: "ready".into(),
+                topology_peers: Vec::new(),
+                labels,
+            };
+            assert_eq!(policy.member_visible(&member), visible);
+            assert_eq!(policy.identity_visible(&record), visible);
         }
     }
 
@@ -5097,8 +5217,13 @@ pub(crate) mod tests {
         plan.input.instructions =
             Some("Review exact head SHA `abc123` using existing specialists.".to_string());
 
-        let message = member_initial_message_for_plan(&plan, "review_orchestrator")
-            .expect("final gate coordinator assignment");
+        plan.template.members = vec![MaterializedMobMember {
+            name: "review_orchestrator".into(),
+            profile: "custom_review".into(),
+            agent: native_agent_profile(&["mob"]),
+        }];
+        let (identity, message) = assignment_for_plan(&plan, "custom_review").unwrap();
+        assert_eq!(identity.as_str(), "issue_LUC-900__review_5Forchestrator");
 
         assert!(message.contains("Coordinator: review_orchestrator"));
         assert!(message.contains("fugue_complete_final_pr_gate"));
@@ -5109,8 +5234,30 @@ pub(crate) mod tests {
     #[test]
     fn implementation_members_do_not_receive_bootstrap_assignment() {
         let plan = launch_plan();
+        let (identity, message) = assignment_for_plan(&plan, "review_orchestrator").unwrap();
+        assert_eq!(identity.as_str(), "issue_LUC-900__issue_5Flead");
+        assert!(message.contains("Coordinate the worker peers"));
+        assert!(coordinator_spec().unwrap().initial_message.is_none());
+    }
 
-        assert!(member_initial_message_for_plan(&plan, "coder").is_none());
+    #[test]
+    fn review_assignment_requires_its_own_coordinator_and_carries_the_active_charter() {
+        let mut plan = launch_plan();
+        plan.input.template_id.0 = "independent_review".into();
+        assert!(assignment_for_plan(&plan, "review").is_err());
+        plan.template.members = vec![MaterializedMobMember {
+            name: "review_orchestrator".into(),
+            profile: "review".into(),
+            agent: NativeAgentProfile {
+                additional_instructions: Some(vec!["Use the verified head only.".into()]),
+                ..native_agent_profile(&["mob"])
+            },
+        }];
+        let (identity, message) = assignment_for_plan(&plan, "review").unwrap();
+        assert_eq!(identity.as_str(), "issue_LUC-900__review_5Forchestrator");
+        assert!(message.contains("Use the verified head only."));
+        assert!(message.contains("Test issue mob launch"));
+        assert!(!message.contains("fugue_complete_final_pr_gate"));
     }
 
     #[test]
@@ -6198,6 +6345,7 @@ pub(crate) mod tests {
             timestamp_ms: 1,
             runtime_key: "runtime".to_string(),
             identity: "LUC-642/coder".to_string(),
+            mob_id: None,
             conversation_id: None,
             session_id: None,
             kind: "interaction_failed".to_string(),
@@ -6234,6 +6382,7 @@ pub(crate) mod tests {
             timestamp_ms: 1,
             runtime_key: "runtime".to_string(),
             identity: "LUC-654/coder".to_string(),
+            mob_id: None,
             conversation_id: None,
             session_id: None,
             kind: "interaction_failed".to_string(),
@@ -6352,7 +6501,7 @@ pub(crate) mod tests {
             .bootstrap_repo_kapellmeister()
             .await
             .expect("initial coordinator");
-        // A failed peer-wiring pass must not prevent subsequent diagnostics.
+        // A missing declared peer must not prevent subsequent diagnostics.
         let original_meerkat = registry.meerkat.clone();
         registry.meerkat.repository_runtime = Some(crate::config::RepositoryRuntimeBinding {
             repository: crate::ensemble::config::RepoId::try_from("unavailable-peer".to_owned())
@@ -6513,9 +6662,24 @@ pub(crate) mod tests {
             MetaRuntimeRegistry::with_templates(config.clone(), BTreeMap::new(), BTreeMap::new())
                 .with_host_signal_binding(binding.clone());
         registry.bootstrap_repo_kapellmeister().await.unwrap();
+        // The declared coordinator starts idle. Hold one real input open to
+        // exercise shutdown with a second native continuation queued.
+        registry
+            .deliver_repo_kapellmeister_signal(
+                &scope,
+                &crate::host_signal_journal::PendingSignal {
+                    key: crate::host_signal_journal::DeliveryKey("blocking-fixture".into()),
+                    envelope: SignalEnvelope {
+                        content: "Hold this test turn".into(),
+                        mode: SignalHandlingMode::Steer,
+                    },
+                },
+            )
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(10), client.entered.notified())
             .await
-            .expect("bootstrap provider request must be in flight");
+            .expect("first provider request must be in flight");
         let mut journal = binding.open().unwrap();
         let mut update = journal.begin().unwrap();
         update
@@ -6990,6 +7154,76 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn replayed_issue_assignment_has_one_native_input() {
+        if !isolated_runtime_test("replayed_issue_assignment_has_one_native_input") {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("tempdir");
+        let registry = MetaRuntimeRegistry::with_templates(
+            test_meerkat_config(temp.path().join("state")),
+            BTreeMap::new(),
+            BTreeMap::from([("implementation_mob".to_string(), test_template())]),
+        );
+        let host = MetaRuntimeNativeMobExecutionHost::from_registry(registry.clone());
+        let plan = launch_plan();
+        let run_id = MobRunId(plan.input.idempotency_key.0.clone());
+        let (lead, assignment) = assignment_for_plan(&plan, "review").unwrap();
+        for _ in 0..2 {
+            let runtime = host.materialize_plan_async(&plan).await.unwrap();
+            deliver_assignment(&runtime, lead.clone(), assignment.clone(), &run_id)
+                .await
+                .expect("admit identical assignment");
+        }
+        let runtime = registry.runtime().await.unwrap();
+        assert!(
+            deliver_assignment(&runtime, lead.clone(), "different job".into(), &run_id)
+                .await
+                .is_err(),
+            "an assignment key cannot be reused for different content"
+        );
+        let member = runtime
+            .mob_handle()
+            .get_member(&lead)
+            .await
+            .unwrap()
+            .unwrap();
+        let session_id = member.bridge_session_id().unwrap().to_string();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let history = runtime
+                    .mob_runtime()
+                    .read_session_history(&session_id, 0, None)
+                    .await
+                    .unwrap();
+                let copies = history
+                    .messages
+                    .iter()
+                    .filter(|message| {
+                        matches!(message, meerkat_core::types::Message::User(input)
+                            if input.text_content().contains(&assignment))
+                    })
+                    .count();
+                if copies > 0 {
+                    assert_eq!(copies, 1);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("assignment must reach the lead");
+        runtime.mob_handle().retire(lead.clone()).await.unwrap();
+        host.materialize_plan_async(&plan).await.unwrap();
+        assert!(
+            deliver_assignment(&runtime, lead, assignment, &run_id)
+                .await
+                .is_err(),
+            "a replay for a retired lead cannot count as a new launch"
+        );
+        registry.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn runtime_members_emit_canonical_structural_events() {
         if !isolated_runtime_test("runtime_members_emit_canonical_structural_events") {
             return;
@@ -7077,9 +7311,21 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(
-            !wiring_events.is_empty(),
-            "Meta should own and emit topology wiring events"
+            wiring_events
+                .iter()
+                .any(|event| event.kind == "members_wired_batch"),
+            "Core should materialize the issue links as a native batch"
         );
+        let handle = runtime.mob_handle();
+        let lead = AgentIdentity::from("issue_LUC-900__issue_5Flead");
+        let coordinator = AgentIdentity::from(KAPELLMEISTER);
+        let planner = AgentIdentity::from("issue_LUC-900__planner");
+        let coder = AgentIdentity::from("issue_LUC-900__coder");
+        assert!(handle.member_can_message(&lead, &coordinator).unwrap());
+        assert!(handle.member_can_message(&planner, &coder).unwrap());
+        assert!(handle.member_can_message(&coder, &lead).unwrap());
+        assert!(!handle.member_can_message(&coordinator, &coder).unwrap());
+        drop(handle);
 
         let review_id = MobRunId("independent-review:LUC-900".into());
         {
@@ -7172,7 +7418,7 @@ pub(crate) mod tests {
         let host = MetaRuntimeNativeMobExecutionHost::from_registry(registry.clone());
         for (index, stage) in [
             LaunchPauseStage::BeforeMembers,
-            LaunchPauseStage::AfterLead,
+            LaunchPauseStage::AfterReconcile,
             LaunchPauseStage::BeforeKickoff,
         ]
         .into_iter()
@@ -7632,6 +7878,12 @@ pub(crate) mod tests {
             .await
             .expect("bootstrap");
         let runtime = registry.runtime().await.expect("runtime");
+        let identity = AgentIdentity::from(KAPELLMEISTER);
+        assert!(matches!(
+            runtime.mob_handle().identity_entry(&identity).unwrap(),
+            meerkat_mob::IdentityEntryRead::Entry(entry)
+                if entry.origin == meerkat_mob::IdentityEntryOrigin::Declared
+        ));
         let before = runtime
             .mob_handle()
             .get_member(&AgentIdentity::from(KAPELLMEISTER))

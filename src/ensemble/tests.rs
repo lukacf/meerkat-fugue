@@ -92,6 +92,36 @@ struct Accepted {
     interaction_id: String,
 }
 
+#[derive(Deserialize)]
+struct ConsoleRoster {
+    identities: Vec<meerkat_meta::ConsoleIdentityRecord>,
+}
+
+async fn console_roster(client: &reqwest::Client, url: &str, count: usize) -> ConsoleRoster {
+    // Registration refreshes the native read model asynchronously.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let roster = client
+                .get(url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<ConsoleRoster>()
+                .await
+                .unwrap();
+            if roster.identities.len() >= count {
+                assert_eq!(roster.identities.len(), count);
+                return roster;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("native Console must publish the full repository roster")
+}
+
 fn git_repository(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
     let status = std::process::Command::new("git")
@@ -270,7 +300,14 @@ async fn http_proof() {
         "forming teams must not start unsolicited work"
     );
 
-    for repo in ["api", "web"] {
+    let shared = console_roster(
+        &client,
+        &format!("{base}/console/identities"),
+        sessions.len(),
+    )
+    .await;
+    for repository in &overview.runtime.repositories {
+        let repo = &repository.repo;
         let html = client
             .get(format!("{base}/repos/{repo}/console"))
             .send()
@@ -283,15 +320,38 @@ async fn http_proof() {
             .unwrap();
         assert!(!html.contains("content=\"/api/repos/"));
         assert!(html.contains("/console/assets/console-app.js"));
-        assert!(
-            client
-                .get(format!("{base}/api/repos/{repo}/meta/console/identities"))
-                .send()
-                .await
-                .unwrap()
-                .status()
-                .is_success()
-        );
+        let local = console_roster(
+            &client,
+            &format!("{base}/api/repos/{repo}/meta/console/identities"),
+            repository.members.len(),
+        )
+        .await;
+        for member in &repository.members {
+            let namespaced = format!("{repo}/{}", member.identity);
+            let aggregate = shared
+                .identities
+                .iter()
+                .find(|row| row.identity == namespaced)
+                .unwrap();
+            let direct = local
+                .identities
+                .iter()
+                .find(|row| row.identity == member.identity)
+                .unwrap();
+            assert_eq!(aggregate.runtime_key, *repo);
+            for record in [aggregate, direct] {
+                assert!(record.addressable);
+                assert_eq!(record.session_id, member.session_id);
+                assert_eq!(record.labels["console_group"], *repo);
+                assert_eq!(record.labels["role"], member.member_id);
+                let class = if member.member_id == "representative" {
+                    "representative"
+                } else {
+                    "specialist"
+                };
+                assert_eq!(record.labels["class"], class);
+            }
+        }
     }
     for (asset, content_type) in [
         ("console-app.js", "application/javascript"),
@@ -388,12 +448,108 @@ async fn http_proof() {
     })
     .await
     .unwrap();
+    shared_console_round_trip(&client, &base).await;
     server.abort();
     let _ = server.await;
     integrated_http_proof(fixture.path(), Arc::clone(&runtime)).await;
     runtime.shutdown().await.unwrap();
     drop(runtime);
     workspace_enrollment_proof().await;
+}
+
+async fn shared_console_round_trip(client: &reqwest::Client, base: &str) {
+    use futures::TryStreamExt;
+    use meerkat_meta::{ConsoleTimelineEvent, ConsoleTimelineInteractionAccepted};
+    use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
+
+    async fn next_event(lines: &mut Lines<impl AsyncBufRead + Unpin>) -> ConsoleTimelineEvent {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("live console stream");
+            if let Some(data) = line.strip_prefix("data:") {
+                return serde_json::from_str(data).unwrap();
+            }
+        }
+    }
+
+    let target = "web/web:representative";
+    let stream = client
+        .get(format!("{base}/console/timeline/stream"))
+        .query(&[("identity", target)])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes_stream()
+        .map_err(std::io::Error::other);
+    let mut lines = tokio_util::io::StreamReader::new(stream).lines();
+    // Subscribe before sending so a snapshot cannot pass for a live event.
+    while !matches!(
+        next_event(&mut lines).await,
+        ConsoleTimelineEvent::SnapshotComplete { .. }
+    ) {}
+
+    let request = meerkat_meta::ConsoleSendRequest {
+        identity: target.into(),
+        content: serde_json::json!("Confirm the shared Console reached the web repository."),
+        origin: "console".into(),
+        idempotency_key: "web-console-proof".into(),
+        handling_mode: None,
+        origin_kind: Some(meerkat_meta::ConsoleTurnOrigin::Operator),
+        skill_refs: Vec::new(),
+    };
+    let submit = || async {
+        client
+            .post(format!("{base}/console/send"))
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<ConsoleTimelineInteractionAccepted>()
+            .await
+            .unwrap()
+    };
+    let accepted = submit().await;
+    let retry = submit().await;
+    assert_eq!(accepted.identity, target);
+    assert_eq!(accepted.interaction_id, retry.interaction_id);
+    assert_eq!(accepted.input_frame_id, retry.input_frame_id);
+    loop {
+        if let ConsoleTimelineEvent::ConsoleFrame { frame } = next_event(&mut lines).await
+            && frame.id == accepted.input_frame_id
+        {
+            assert_eq!(frame.identity, target);
+            assert_eq!(frame.kind, "user_input");
+            break;
+        }
+    }
+    drop(lines);
+    let history = client
+        .get(format!("{base}/console/timeline"))
+        .query(&[("identity", target)])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<meerkat_meta::ConsoleTimelineWindowPage>()
+        .await
+        .unwrap();
+    let mut inputs = history
+        .frames
+        .iter()
+        .filter(|frame| frame.kind == "user_input");
+    assert_eq!(inputs.next().unwrap().id, accepted.input_frame_id);
+    assert!(
+        inputs.next().is_none(),
+        "a retry duplicated the console input"
+    );
 }
 
 async fn integrated_http_proof(root: &Path, runtime: Arc<EnsembleRuntime>) {
