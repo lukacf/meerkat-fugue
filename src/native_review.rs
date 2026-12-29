@@ -776,6 +776,8 @@ fn verify(
 
 mod notifications;
 pub(crate) use notifications::recover_notifications;
+#[cfg(test)]
+pub(crate) use notifications::replay as replay_notifications;
 
 #[cfg(test)]
 mod tests;

@@ -85,6 +85,14 @@ Labels route work to the configured template and review-cycle limits. Optional
 in-process through Meta; Fugue does not launch a second `rkat-rpc` process or
 call a separate `mob/flow_run` endpoint.
 
+An issue launch stays `Pending` while Fugue creates the members and connects
+them. Before sending the first assignment, Fugue saves the target session,
+message and a fresh delivery key in the run record. A restart retries that
+same input against the original session. Meerkat deduplicates the send even
+if it committed just before shutdown. Once Meerkat confirms the commit, Fugue
+marks the run `Running` and clears the pending message. Requeuing a cleaned-up
+issue starts a new assignment with a new key.
+
 ## Required member tools
 
 Planner, coder, and reviewer profiles normally need:

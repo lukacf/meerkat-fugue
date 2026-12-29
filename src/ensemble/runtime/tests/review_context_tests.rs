@@ -173,15 +173,28 @@ async fn native_review_tool_refuses_missing_session_origin() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_review_replays_missed_terminals_and_delivers_live_wakes_once() {
-    use crate::review_admission::ReviewCaller;
-    use crate::review_requests::{ReviewRequestDraft, ReviewRequestStore};
-    use meerkat_mob::{AgentIdentity, FlowRoleTargets, MobRunStatus, SpawnMemberSpec};
-
     const NAME: &str =
         "review_context_tests::native_review_replays_missed_terminals_and_delivers_live_wakes_once";
-    if !isolated(NAME) {
-        return;
+    if isolated(NAME) {
+        exercise_review_notifications(false).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_review_replay_waits_for_retirement_and_skips_reused_name() {
+    const NAME: &str =
+        "review_context_tests::native_review_replay_waits_for_retirement_and_skips_reused_name";
+    if isolated(NAME) {
+        exercise_review_notifications(true).await;
+    }
+}
+
+async fn exercise_review_notifications(retire_during_replay: bool) {
+    use crate::review_admission::ReviewCaller;
+    use crate::review_requests::{ReviewRequestDraft, ReviewRequestStore};
+    use meerkat::{ContinuationKey, ContinuationOwner, ContinuationStatus};
+    use meerkat_mob::{AgentIdentity, FlowRoleTargets, MobRunStatus, SpawnMemberSpec};
+
     let temp = tempfile::tempdir().unwrap();
     let mut config = fixture_config(temp.path());
     config.repositories.retain(|id, _| id.as_str() == "alpha");
@@ -206,15 +219,12 @@ async fn native_review_replays_missed_terminals_and_delivers_live_wakes_once() {
     let runtime = ensemble.repository(&repo).unwrap();
     let handle = runtime.mob_handle();
     let member = AgentIdentity::from("issue_TEST-1__review_5Forchestrator");
-    handle
-        .ensure_member(
-            SpawnMemberSpec::host_root("review_orchestrator", member.clone())
-                .with_runtime_mode(MobRuntimeMode::AutonomousHost)
-                .with_context(json!({"fugue":{"worktree_path":temp.path().join("alpha")}}))
-                .with_initial_message("Wait for independent review.".to_owned()),
-        )
-        .await
-        .unwrap();
+    let spec = SpawnMemberSpec::host_root("review_orchestrator", member.clone())
+        .with_runtime_mode(MobRuntimeMode::AutonomousHost)
+        .with_context(json!({"fugue":{"worktree_path":temp.path().join("alpha")}}))
+        .with_initial_message("Wait for independent review.".to_owned());
+    handle.ensure_member(spec.clone()).await.unwrap();
+    let lifecycle = Arc::new(tokio::sync::Mutex::new(()));
     let session = handle.resolve_bridge_session_id(&member).await.unwrap();
     let caller = ReviewCaller::new(
         meerkat_core::MobMemberBinding {
@@ -259,8 +269,8 @@ async fn native_review_replays_missed_terminals_and_delivers_live_wakes_once() {
             .unwrap();
         assert_eq!(reference.runs.len(), 2);
         notices.push(format!("Native review round {} ended.", intent.round));
-        tokio::time::timeout(Duration::from_secs(40), async {
-            if initial {
+        if initial {
+            tokio::time::timeout(Duration::from_secs(40), async {
                 for run_id in &reference.runs {
                     loop {
                         let run = handle.flow_status(run_id.clone()).await.unwrap().unwrap();
@@ -271,14 +281,68 @@ async fn native_review_replays_missed_terminals_and_delivers_live_wakes_once() {
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                 }
-                // Competing recovery scans and subscribers must converge on one
-                // native continuation, including for the next live terminal.
-                for _ in 0..2 {
-                    crate::native_review::recover_notifications(runtime, store.clone())
+            })
+            .await
+            .expect("review flows must finish before replay");
+            if retire_during_replay {
+                // Start recovery while cleanup owns the name and the old session
+                // is still live. Resume the same scan after the name is reused.
+                let guard = lifecycle.lock().await;
+                let weak = Arc::downgrade(runtime);
+                let replay =
+                    crate::native_review::replay_notifications(&weak, &handle, &store, &lifecycle);
+                tokio::pin!(replay);
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(1), &mut replay)
                         .await
-                        .unwrap();
-                }
+                        .is_err(),
+                    "replay bypassed the member lifecycle lock"
+                );
+                handle.retire(member.clone()).await.unwrap();
+                handle.ensure_member(spec.clone()).await.unwrap();
+                assert_ne!(
+                    handle.resolve_bridge_session_id(&member).await.unwrap(),
+                    session
+                );
+                drop(guard);
+                replay.await.unwrap();
+
+                // Even a pending commit could later wake the replacement.
+                let service = runtime
+                    .mob_runtime()
+                    .agent_mob_mcp_state()
+                    .unwrap()
+                    .continuation_service()
+                    .unwrap();
+                let owner = ContinuationOwner::Member {
+                    mob_id: handle.mob_id().to_string(),
+                    identity: member.to_string(),
+                };
+                let key = ContinuationKey::new(format!(
+                    "member_send:fugue-review-terminal:{}",
+                    intent.round
+                ))
+                .unwrap();
+                assert!(matches!(
+                    service.continuation_status(&owner, &key).await.unwrap(),
+                    ContinuationStatus::NotCommitted
+                ));
+                ensemble.shutdown().await.unwrap();
+                return;
             }
+            // Competing recovery scans and subscribers must converge on one
+            // native continuation, including for the next live terminal.
+            for _ in 0..2 {
+                crate::native_review::recover_notifications(
+                    runtime,
+                    store.clone(),
+                    lifecycle.clone(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(40), async {
             loop {
                 let history = runtime
                     .mob_runtime()

@@ -12,6 +12,7 @@ use meerkat_core::types::HandlingMode;
 use meerkat_meta::UnifiedRuntime;
 use meerkat_mob::{AgentIdentity, MobEvent, MobEventKind, MobHandle, MobRun, MobRunStatus, RunId};
 use serde::Deserialize;
+use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::{ReviewIntent, admission_key, flow_id, reference_for};
@@ -22,6 +23,7 @@ use crate::review_requests::ReviewRequestStore;
 pub(crate) async fn recover_notifications(
     runtime: &Arc<UnifiedRuntime>,
     store: ReviewRequestStore,
+    member_lifecycle: Arc<Mutex<()>>,
 ) -> Result<(), String> {
     let service = runtime
         .mob_runtime()
@@ -43,7 +45,14 @@ pub(crate) async fn recover_notifications(
         let run = async {
             let mut events = subscription;
             loop {
-                follow(&runtime, &handle, &store, &mut events.event_rx).await;
+                follow(
+                    &runtime,
+                    &handle,
+                    &store,
+                    &member_lifecycle,
+                    &mut events.event_rx,
+                )
+                .await;
                 // The stream closed. Subscribe before replay so no event can fall in the gap.
                 events = loop {
                     sleep(Duration::from_secs(2)).await;
@@ -69,6 +78,7 @@ async fn follow(
     runtime: &Weak<UnifiedRuntime>,
     handle: &MobHandle,
     store: &ReviewRequestStore,
+    member_lifecycle: &Mutex<()>,
     events: &mut tokio::sync::mpsc::Receiver<MobEvent>,
 ) {
     // Scan once per connection. Retry only on an error or ambiguous commit.
@@ -76,7 +86,7 @@ async fn follow(
     loop {
         let event = tokio::select! {
             () = sleep_until(scan.unwrap_or_else(Instant::now)), if scan.is_some() => {
-                scan = match replay(runtime, handle, store).await {
+                scan = match replay(runtime, handle, store, member_lifecycle).await {
                     Ok(()) => None,
                     Err(error) => {
                         tracing::error!(%error, "could not recover native review notifications");
@@ -101,7 +111,7 @@ async fn follow(
             _ => continue,
         };
         if flow.as_str().starts_with("fugue-review-")
-            && let Err(error) = notify(runtime, handle, store, &run_id).await
+            && let Err(error) = notify(runtime, handle, store, member_lifecycle, &run_id).await
         {
             tracing::warn!(%run_id, %error, "native review notification needs recovery");
             scan.get_or_insert(Instant::now() + Duration::from_secs(2));
@@ -109,10 +119,11 @@ async fn follow(
     }
 }
 
-async fn replay(
+pub(crate) async fn replay(
     runtime: &Weak<UnifiedRuntime>,
     handle: &MobHandle,
     store: &ReviewRequestStore,
+    member_lifecycle: &Mutex<()>,
 ) -> Result<()> {
     let reader = store.clone();
     let intents = tokio::task::spawn_blocking(move || reader.observed()).await??;
@@ -124,7 +135,7 @@ async fn replay(
             .runs
             .first()
             .context("review without selected roles")?;
-        if let Err(error) = notify(runtime, handle, store, first).await {
+        if let Err(error) = notify(runtime, handle, store, member_lifecycle, first).await {
             // A failed wake must not starve other repository members.
             result = Err(error.context(format!("review round {}", intent.round)));
         }
@@ -177,6 +188,7 @@ async fn notify(
     runtime: &Weak<UnifiedRuntime>,
     handle: &MobHandle,
     store: &ReviewRequestStore,
+    member_lifecycle: &Mutex<()>,
     id: &RunId,
 ) -> Result<()> {
     let send = async {
@@ -200,6 +212,9 @@ async fn notify(
             "foreign review recipient"
         );
         let member = AgentIdentity::from(binding.member.as_str());
+        // The keyed send resolves the name again at commit. Fence that lookup
+        // and the live checks against retirement and reuse, one notice at a time.
+        let _lifecycle = member_lifecycle.lock().await;
         if handle.resolve_bridge_session_id(&member).await.as_ref()
             != Some(caller.origin_session_id())
             || handle

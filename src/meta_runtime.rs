@@ -88,15 +88,35 @@ struct FugueMobJob {
     member_identities: Vec<String>,
     notified_member_failure_cursors: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_assignment: Option<PendingAssignment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     launch_failure: Option<crate::tools::NativeLaunchFailure>,
 }
 
+/// Retain the exact native input until Core confirms a durable commit.
+/// An issue can return to the queue with the same run ID after cleanup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingAssignment {
+    key: String,
+    target: AgentIdentity,
+    session: meerkat_core::SessionId,
+    content: String,
+}
+
 impl FugueMobJob {
+    /// Only meaningful after acquiring the member lifecycle lock. A live
+    /// launch owns that lock from reservation to the end of its first send.
+    fn interrupted_before_assignment(&self) -> bool {
+        self.run.status == MobRunStatus::Pending && self.pending_assignment.is_none()
+    }
+
     fn new(run: MobRunSnapshot, member_identities: Vec<String>) -> Self {
         Self {
             run,
             member_identities,
             notified_member_failure_cursors: BTreeSet::new(),
+            pending_assignment: None,
             launch_failure: None,
         }
     }
@@ -314,6 +334,7 @@ enum LaunchPauseStage {
     BeforeMembers,
     AfterReconcile,
     BeforeKickoff,
+    AfterKickoff,
 }
 
 #[cfg(test)]
@@ -660,7 +681,12 @@ impl MetaRuntimeRegistry {
             .set(specialists)
             .map_err(|_| "repository specialists are already attached")?;
         if self.reviews_enabled() {
-            crate::native_review::recover_notifications(&runtime, self.review_requests()).await?;
+            crate::native_review::recover_notifications(
+                &runtime,
+                self.review_requests(),
+                self.member_lifecycle.clone(),
+            )
+            .await?;
         }
         *current = Some(runtime);
         Ok(())
@@ -2663,6 +2689,7 @@ impl NativeMobExecutionHost for MetaRuntimeNativeMobExecutionHost {
         _max_successes: usize,
     ) -> Result<(), String> {
         self.registry.restore_jobs()?;
+        let _lifecycle = self.lock_member_lifecycle()?;
         let jobs = self
             .registry
             .jobs
@@ -2675,21 +2702,16 @@ impl NativeMobExecutionHost for MetaRuntimeNativeMobExecutionHost {
         block_on(async {
             let runtime = self.registry.runtime().await?;
             for job in jobs {
-                for identity in &job.member_identities {
-                    let member = runtime
-                        .mob_handle()
-                        .get_member(&AgentIdentity::from(identity.as_str()))
-                        .await
-                        .map_err(|error| {
-                            format!("verify recovered native member {identity}: {error}")
-                        })?;
-                    if member.is_none() {
-                        return Err(format!(
-                            "Fugue run {} has an incomplete native launch: member {identity} is absent; preserve its workspace and requeue the issue after inspection",
-                            job.run.run_id.0
-                        ));
-                    }
+                if job.interrupted_before_assignment() {
+                    // No send was possible. Keep failure evidence for the
+                    // coordinator and let unrelated jobs recover normally.
+                    self.set_launch_failure(
+                        &job.run.run_id,
+                        "Launch interrupted before assignment. Inspect the workspace and requeue the issue.".into(),
+                    )?;
+                    continue;
                 }
+                self.restore_job(&runtime, &job).await?;
             }
             Ok(())
         })?
@@ -2796,43 +2818,22 @@ impl NativeMobExecutionHost for MetaRuntimeNativeMobExecutionHost {
             );
         }
         let run_id = MobRunId(plan.input.idempotency_key.0.clone());
-        let now = Utc::now();
-        let (run, spawned, resumed) = match self.registry.jobs.lock() {
-            Ok(mut jobs) => {
-                if let Some(existing) = jobs.get_mut(&run_id.0)
-                    && meta_runtime_run_status_is_active(existing.run.status)
-                {
-                    existing.run.updated_at = now;
-                    (existing.run.clone(), false, true)
-                } else {
-                    let run = meta_runtime_run_snapshot_from_plan(&run_id, &plan, now);
-                    jobs.insert(
-                        run_id.0.clone(),
-                        FugueMobJob::new(run.clone(), member_identities_for_plan(&plan)),
-                    );
-                    (run, true, false)
-                }
-            }
-            Err(_) => {
-                return err(
-                    FugueToolOperation::MobSpawnOrResumeExecution,
-                    "Meta run registry lock is poisoned",
-                );
-            }
+        let (mut job, spawned) = match self.reserve_launch(&run_id, &plan) {
+            Ok(result) => result,
+            Err(message) => return err(FugueToolOperation::MobSpawnOrResumeExecution, &message),
         };
-
-        match self.registry.jobs.lock() {
-            Ok(jobs) => {
-                if let Err(message) = self.registry.persist_jobs(&jobs) {
-                    return err(FugueToolOperation::MobSpawnOrResumeExecution, &message);
-                }
+        if !spawned && job.run.status == MobRunStatus::Pending {
+            // Owning the lifecycle guard means no launch task is still
+            // preparing this job. Finish the interrupted admission first.
+            let result = block_on(async {
+                let runtime = self.registry.runtime().await?;
+                self.restore_job(&runtime, &job).await
+            })
+            .and_then(|result| result);
+            if let Err(message) = result {
+                return err(FugueToolOperation::MobSpawnOrResumeExecution, &message);
             }
-            Err(_) => {
-                return err(
-                    FugueToolOperation::MobSpawnOrResumeExecution,
-                    "Fugue run registry poisoned",
-                );
-            }
+            job.run.status = MobRunStatus::Running;
         }
         if spawned {
             match tokio::runtime::Handle::try_current() {
@@ -2886,9 +2887,9 @@ impl NativeMobExecutionHost for MetaRuntimeNativeMobExecutionHost {
         }
         ok(FugueToolOutput::MobSpawnOrResumeExecution(
             SpawnOrResumeExecutionOutput {
-                run,
+                run: job.run,
                 spawned,
-                resumed,
+                resumed: !spawned,
             },
         ))
     }
@@ -3089,32 +3090,112 @@ impl MetaRuntimeNativeMobExecutionHost {
         Ok(retired)
     }
 
+    fn reserve_launch(
+        &self,
+        run_id: &MobRunId,
+        plan: &NativeMobLaunchPlan,
+    ) -> Result<(FugueMobJob, bool), String> {
+        let mut jobs = self
+            .registry
+            .jobs
+            .lock()
+            .map_err(|_| "Fugue run registry poisoned".to_string())?;
+        if let Some(existing) = jobs.get(&run_id.0)
+            && meta_runtime_run_status_is_active(existing.run.status)
+            && !existing.interrupted_before_assignment()
+        {
+            return Ok((existing.clone(), false));
+        }
+        let mut run = meta_runtime_run_snapshot_from_plan(run_id, plan, Utc::now());
+        run.status = MobRunStatus::Pending;
+        let job = FugueMobJob::new(run, member_identities_for_plan(plan));
+        let mut updated = jobs.clone();
+        updated.insert(run_id.0.clone(), job.clone());
+        self.registry.persist_jobs(&updated)?;
+        *jobs = updated;
+        Ok((job, true))
+    }
+
+    async fn restore_job(&self, runtime: &UnifiedRuntime, job: &FugueMobJob) -> Result<(), String> {
+        let run_id = &job.run.run_id;
+        for identity in &job.member_identities {
+            let member = runtime
+                .mob_handle()
+                .get_member(&AgentIdentity::from(identity.as_str()))
+                .await
+                .map_err(|error| format!("verify recovered native member {identity}: {error}"))?;
+            if member.is_none() {
+                return Err(format!(
+                    "Fugue run {} has an incomplete native launch: member {identity} is absent; preserve its workspace and requeue the issue after inspection",
+                    run_id.0
+                ));
+            }
+        }
+        if job.run.status == MobRunStatus::Pending {
+            let assignment = job.pending_assignment.as_ref().ok_or_else(|| format!(
+                "Fugue run {} was interrupted before wiring finished. Inspect the workspace and requeue the issue",
+                run_id.0
+            ))?;
+            self.commit_assignment(runtime, run_id, assignment).await?;
+        }
+        Ok(())
+    }
+
     async fn complete_spawn_or_resume_plan_async(
         &self,
         plan: NativeMobLaunchPlan,
         run_id: MobRunId,
-        lifecycle: tokio::sync::OwnedMutexGuard<()>,
+        _lifecycle: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), String> {
-        // Reconcile the whole assignment before admitting its single first
-        // input. The native ledger binds that input to this incarnation.
-        let result = async {
+        let prepared = async {
             let (target, content) = assignment_for_plan(
                 &plan,
                 &self.registry.independent_review.orchestrator_profile,
             )?;
             let runtime = self.materialize_plan_async(&plan).await?;
-            #[cfg(test)]
-            self.pause_launch_for_test(LaunchPauseStage::BeforeKickoff)
-                .await;
-            deliver_assignment(&runtime, target, content, &run_id).await?;
-            self.set_run_status(&run_id, MobRunStatus::Running)
+            let assignment = PendingAssignment::new(&runtime, target, content).await?;
+            self.update_job(&run_id, |job| {
+                job.pending_assignment = Some(assignment.clone())
+            })?;
+            Ok::<_, String>((runtime, assignment))
         }
         .await;
-        if let Err(message) = &result {
-            self.set_launch_failure(&run_id, message.clone())?;
+        let (runtime, assignment) = match prepared {
+            Ok(prepared) => prepared,
+            Err(message) => {
+                self.set_launch_failure(&run_id, message.clone())?;
+                return Err(message);
+            }
+        };
+        #[cfg(test)]
+        self.pause_launch_for_test(LaunchPauseStage::BeforeKickoff)
+            .await;
+        self.commit_assignment(&runtime, &run_id, &assignment).await
+    }
+
+    async fn commit_assignment(
+        &self,
+        runtime: &UnifiedRuntime,
+        run_id: &MobRunId,
+        assignment: &PendingAssignment,
+    ) -> Result<(), String> {
+        match assignment.deliver(runtime).await {
+            Ok(()) => {
+                #[cfg(test)]
+                self.pause_launch_for_test(LaunchPauseStage::AfterKickoff)
+                    .await;
+                self.update_job(run_id, |job| {
+                    job.run.status = MobRunStatus::Running;
+                    job.pending_assignment = None;
+                })
+            }
+            Err(AssignmentError::Rejected(message)) => {
+                self.set_launch_failure(run_id, message.clone())?;
+                Err(message)
+            }
+            // Do not replace a possibly committed key on retry.
+            Err(AssignmentError::Unknown(message)) => Err(message),
         }
-        drop(lifecycle);
-        result
     }
 
     #[cfg(test)]
@@ -3266,18 +3347,21 @@ impl MetaRuntimeNativeMobExecutionHost {
     }
 
     fn set_launch_failure(&self, run_id: &MobRunId, message: String) -> Result<(), String> {
-        self.update_run_status(run_id, MobRunStatus::Failed, Some(message))
+        self.update_job(run_id, |job| {
+            job.run.status = MobRunStatus::Failed;
+            job.run.completed_at = Some(job.run.updated_at);
+            job.pending_assignment = None;
+            job.launch_failure = Some(crate::tools::NativeLaunchFailure {
+                occurred_at: job.run.updated_at,
+                message,
+            });
+        })
     }
 
-    fn set_run_status(&self, run_id: &MobRunId, status: MobRunStatus) -> Result<(), String> {
-        self.update_run_status(run_id, status, None)
-    }
-
-    fn update_run_status(
+    fn update_job(
         &self,
         run_id: &MobRunId,
-        status: MobRunStatus,
-        launch_error: Option<String>,
+        update: impl FnOnce(&mut FugueMobJob),
     ) -> Result<(), String> {
         let mut jobs = self
             .registry
@@ -3288,18 +3372,8 @@ impl MetaRuntimeNativeMobExecutionHost {
         let Some(job) = updated.get_mut(&run_id.0) else {
             return Err(format!("unknown Fugue run {}", run_id.0));
         };
-        job.run.status = status;
         job.run.updated_at = Utc::now();
-        job.launch_failure = launch_error.map(|message| crate::tools::NativeLaunchFailure {
-            occurred_at: job.run.updated_at,
-            message,
-        });
-        if matches!(
-            status,
-            MobRunStatus::Succeeded | MobRunStatus::Failed | MobRunStatus::Cancelled
-        ) {
-            job.run.completed_at = Some(job.run.updated_at);
-        }
+        update(job);
         self.registry.persist_jobs(&updated)?;
         *jobs = updated;
         Ok(())
@@ -4139,62 +4213,104 @@ fn assignment_for_plan(
     Ok((native_member_identity(&issue, &member.name).into(), content))
 }
 
-async fn deliver_assignment(
-    runtime: &UnifiedRuntime,
-    target: AgentIdentity,
-    content: String,
-    run_id: &MobRunId,
-) -> Result<(), String> {
-    use meerkat_contracts::WireContinuationStatus;
-    use sha2::{Digest, Sha256};
-    let key = format!("fugue-assignment-{:x}", Sha256::digest(run_id.0.as_bytes()));
-    let handle = runtime.mob_handle();
-    let service = runtime
-        .mob_runtime()
-        .agent_mob_mcp_state()
-        .ok_or("native member continuation service is unavailable")?;
-    let receipt = tokio::time::timeout(
-        Duration::from_secs(15),
-        service.mob_member_send_keyed_as_host(
-            handle.mob_id(),
-            target.clone(),
-            content.into(),
-            HandlingMode::Steer,
-            &key,
-        ),
-    )
-    .await
-    .map_err(|_| "native assignment admission unknown after 15s. Retry with the same request key")?
-    .map_err(|error| format!("deliver native assignment: {error}"))?;
-    match receipt.status {
-        // Pending is already durable. Core owns the eventual delivery and
-        // fences the target incarnation even across a process restart.
-        WireContinuationStatus::Pending => Ok(()),
-        WireContinuationStatus::Admitted {
-            session_id,
-            input_id,
-        } => {
-            // Replaying a key after a respawn returns the original receipt.
-            // It cannot make the replacement member responsible for this job.
-            let member = handle
-                .get_member(&target)
-                .await
-                .map_err(|error| format!("verify assignment target {target}: {error}"))?
-                .ok_or_else(|| format!("assignment target {target} disappeared"))?;
-            if input_id.is_empty()
-                || member
-                    .bridge_session_id()
-                    .is_none_or(|session| session.to_string() != session_id)
-            {
-                return Err(format!(
-                    "native assignment has no current input for {target}"
-                ));
-            }
-            Ok(())
+#[derive(Debug)]
+enum AssignmentError {
+    Rejected(String),
+    Unknown(String),
+}
+
+impl PendingAssignment {
+    async fn new(
+        runtime: &UnifiedRuntime,
+        target: AgentIdentity,
+        content: String,
+    ) -> Result<Self, String> {
+        let session = runtime
+            .mob_handle()
+            .resolve_bridge_session_id(&target)
+            .await
+            .ok_or_else(|| format!("no native session for {target}"))?;
+        Ok(Self {
+            key: format!("fugue-assignment-{}", uuid::Uuid::new_v4()),
+            target,
+            session,
+            content,
+        })
+    }
+
+    async fn deliver(&self, runtime: &UnifiedRuntime) -> Result<(), AssignmentError> {
+        use AssignmentError::{Rejected, Unknown};
+        use meerkat_contracts::WireContinuationStatus;
+        use meerkat_mob::{MemberSendIdempotencyRefusal, MobError};
+
+        let handle = runtime.mob_handle();
+        // The host holds member_lifecycle through this check and commit.
+        // Never admit a missed assignment to a replacement session.
+        if handle
+            .resolve_bridge_session_id(&self.target)
+            .await
+            .as_ref()
+            != Some(&self.session)
+        {
+            return Err(Rejected(format!(
+                "native assignment target {} was replaced",
+                self.target
+            )));
         }
-        WireContinuationStatus::Stranded => Err("native assignment target was replaced".into()),
-        WireContinuationStatus::Refused { reason } => {
-            Err(format!("native assignment refused: {reason}"))
+        let service = runtime
+            .mob_runtime()
+            .agent_mob_mcp_state()
+            .ok_or_else(|| Rejected("native member continuation service is unavailable".into()))?;
+        let receipt = tokio::time::timeout(
+            Duration::from_secs(15),
+            service.mob_member_send_keyed_as_host(
+                handle.mob_id(),
+                self.target.clone(),
+                self.content.clone().into(),
+                HandlingMode::Steer,
+                &self.key,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            Unknown(
+                "native assignment admission unknown after 15s. Retry with the same request key"
+                    .into(),
+            )
+        })?
+        .map_err(|error| {
+            let message = format!("deliver native assignment: {error}");
+            match error {
+                MobError::MemberSendIdempotency {
+                    refusal:
+                        MemberSendIdempotencyRefusal::Unavailable { .. }
+                        | MemberSendIdempotencyRefusal::Inconsistent { .. },
+                    ..
+                } => Unknown(message),
+                _ => Rejected(message),
+            }
+        })?;
+        match receipt.status {
+            // Pending is already durable. Core owns eventual delivery.
+            WireContinuationStatus::Pending => Ok(()),
+            WireContinuationStatus::Admitted {
+                session_id,
+                input_id,
+            } => {
+                if input_id.is_empty() || session_id != self.session.to_string() {
+                    return Err(Rejected(format!(
+                        "native assignment has no current input for {}",
+                        self.target
+                    )));
+                }
+                Ok(())
+            }
+            WireContinuationStatus::Stranded => {
+                Err(Rejected("native assignment target was replaced".into()))
+            }
+            WireContinuationStatus::Refused { reason } => {
+                Err(Rejected(format!("native assignment refused: {reason}")))
+            }
         }
     }
 }
@@ -7153,6 +7269,196 @@ pub(crate) mod tests {
         registry.shutdown().await.unwrap();
     }
 
+    fn assignment_test_host(config: MeerkatConfig) -> MetaRuntimeNativeMobExecutionHost {
+        MetaRuntimeNativeMobExecutionHost::from_registry(MetaRuntimeRegistry::with_templates(
+            config,
+            BTreeMap::new(),
+            BTreeMap::from([("implementation_mob".into(), test_template())]),
+        ))
+    }
+
+    fn launch_assignment(
+        host: &MetaRuntimeNativeMobExecutionHost,
+        plan: &NativeMobLaunchPlan,
+        expected: MobRunStatus,
+    ) -> MobRunId {
+        let result = host.spawn_or_resume_plan(plan.clone());
+        let FugueToolResult::Ok {
+            output: FugueToolOutput::MobSpawnOrResumeExecution(receipt),
+            ..
+        } = result
+        else {
+            panic!("launch failed: {result:?}");
+        };
+        assert_eq!(receipt.run.status, expected);
+        assert_eq!(receipt.spawned, expected == MobRunStatus::Pending);
+        assert_eq!(receipt.resumed, expected == MobRunStatus::Running);
+        receipt.run.run_id
+    }
+
+    fn assert_assignment_status(
+        host: &MetaRuntimeNativeMobExecutionHost,
+        run_id: &MobRunId,
+        expected: MobRunStatus,
+    ) {
+        let inspected = host.status(InspectRunInput {
+            run_id: run_id.clone(),
+        });
+        assert!(
+            matches!(
+                &inspected,
+                FugueToolResult::Ok {
+                    output: FugueToolOutput::MobInspectRun(output), ..
+                } if output.run.status == expected
+            ),
+            "{inspected:?}"
+        );
+    }
+
+    async fn assert_lead_assignments(
+        host: &MetaRuntimeNativeMobExecutionHost,
+        plan: &NativeMobLaunchPlan,
+        expected: usize,
+    ) -> String {
+        let (lead, assignment) = assignment_for_plan(plan, "review").unwrap();
+        let runtime = host.registry.runtime().await.unwrap();
+        let member = runtime
+            .mob_handle()
+            .get_member(&lead)
+            .await
+            .unwrap()
+            .unwrap();
+        let session = member.bridge_session_id().unwrap().to_string();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let history = runtime
+                    .mob_runtime()
+                    .read_session_history(&session, 0, None)
+                    .await
+                    .expect("canonical lead history");
+                let copies = history
+                    .messages
+                    .iter()
+                    .filter(|message| {
+                        matches!(message, meerkat_core::types::Message::User(input)
+                            if input.text_content().contains(&assignment))
+                    })
+                    .count();
+                if copies >= expected {
+                    assert_eq!(copies, expected, "assignment count in session {session}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("assignment must reach the lead");
+        session
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requeued_issue_reuses_run_key_but_delivers_to_new_lead() {
+        const NAME: &str = "requeued_issue_reuses_run_key_but_delivers_to_new_lead";
+        if !isolated_runtime_test(NAME) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let host = assignment_test_host(test_meerkat_config(temp.path().join("state")));
+        let plan = launch_plan();
+        let run_id = launch_assignment(&host, &plan, MobRunStatus::Pending);
+        launch_assignment(&host, &plan, MobRunStatus::Running);
+        let original = assert_lead_assignments(&host, &plan, 1).await;
+        assert_eq!(host.cleanup_execution(&run_id, "requeue").unwrap(), 3);
+
+        assert_eq!(
+            launch_assignment(&host, &plan, MobRunStatus::Pending),
+            run_id
+        );
+        launch_assignment(&host, &plan, MobRunStatus::Running);
+        assert_ne!(assert_lead_assignments(&host, &plan, 1).await, original);
+        host.registry.shutdown().await.unwrap();
+    }
+
+    async fn recover_interrupted_assignment(stage: LaunchPauseStage) {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_meerkat_config(temp.path().join("state"));
+        let plan = launch_plan();
+        let host = assignment_test_host(config.clone());
+        // Leave an earlier reservation with no members. It must not prevent
+        // recovery of the fully wired assignment that follows it.
+        let empty_id = MobRunId("native-execution:LUC-899".into());
+        let mut empty = launch_plan();
+        empty.input.idempotency_key = IdempotencyKey(empty_id.0.clone());
+        empty.input.issue = LinearIssueRef::Identifier {
+            identifier: LinearIssueIdentifier("LUC-899".into()),
+        };
+        host.reserve_launch(&empty_id, &empty).unwrap();
+        let pause = LaunchPause {
+            stage,
+            arrived: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+        };
+        *host.registry.launch_pause.lock().unwrap() = Some(pause.clone());
+        let run_id = launch_assignment(&host, &plan, MobRunStatus::Pending);
+        tokio::time::timeout(Duration::from_secs(15), pause.arrived.notified())
+            .await
+            .expect("launch reached kickoff barrier");
+        let committed = usize::from(stage == LaunchPauseStage::AfterKickoff);
+        let original = assert_lead_assignments(&host, &plan, committed).await;
+        assert_assignment_status(&host, &run_id, MobRunStatus::Pending);
+        // Abort the launch task while it still owns the lifecycle lock.
+        host.registry.shutdown().await.unwrap();
+        drop(host);
+
+        let restarted = assignment_test_host(config);
+        restarted
+            .restore_persisted_runtimes(vec!["LUC-900-implementation_mob".into()], 1)
+            .expect("recover interrupted launch");
+        assert_assignment_status(&restarted, &empty_id, MobRunStatus::Failed);
+        if stage == LaunchPauseStage::AfterReconcile {
+            assert_assignment_status(&restarted, &run_id, MobRunStatus::Failed);
+            assert_eq!(
+                launch_assignment(&restarted, &plan, MobRunStatus::Pending),
+                run_id
+            );
+            launch_assignment(&restarted, &plan, MobRunStatus::Running);
+        }
+        assert_assignment_status(&restarted, &run_id, MobRunStatus::Running);
+        assert_eq!(
+            assert_lead_assignments(&restarted, &plan, 1).await,
+            original
+        );
+        launch_assignment(&restarted, &plan, MobRunStatus::Running);
+        assert_eq!(
+            assert_lead_assignments(&restarted, &plan, 1).await,
+            original
+        );
+        restarted.registry.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interrupted_wiring_allows_same_issue_to_be_requeued() {
+        if isolated_runtime_test("interrupted_wiring_allows_same_issue_to_be_requeued") {
+            recover_interrupted_assignment(LaunchPauseStage::AfterReconcile).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restart_delivers_assignment_to_materialized_lead_before_kickoff() {
+        if isolated_runtime_test("restart_delivers_assignment_to_materialized_lead_before_kickoff")
+        {
+            recover_interrupted_assignment(LaunchPauseStage::BeforeKickoff).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restart_deduplicates_committed_assignment_before_running_status() {
+        if isolated_runtime_test("restart_deduplicates_committed_assignment_before_running_status")
+        {
+            recover_interrupted_assignment(LaunchPauseStage::AfterKickoff).await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn replayed_issue_assignment_has_one_native_input() {
         if !isolated_runtime_test("replayed_issue_assignment_has_one_native_input") {
@@ -7166,58 +7472,30 @@ pub(crate) mod tests {
         );
         let host = MetaRuntimeNativeMobExecutionHost::from_registry(registry.clone());
         let plan = launch_plan();
-        let run_id = MobRunId(plan.input.idempotency_key.0.clone());
         let (lead, assignment) = assignment_for_plan(&plan, "review").unwrap();
-        for _ in 0..2 {
-            let runtime = host.materialize_plan_async(&plan).await.unwrap();
-            deliver_assignment(&runtime, lead.clone(), assignment.clone(), &run_id)
-                .await
-                .expect("admit identical assignment");
-        }
-        let runtime = registry.runtime().await.unwrap();
+        let runtime = host.materialize_plan_async(&plan).await.unwrap();
+        let pending = PendingAssignment::new(&runtime, lead.clone(), assignment.clone())
+            .await
+            .unwrap();
+        pending.deliver(&runtime).await.expect("first assignment");
+        host.materialize_plan_async(&plan).await.unwrap();
+        pending
+            .deliver(&runtime)
+            .await
+            .expect("replay identical assignment");
+        let conflict = PendingAssignment {
+            content: "different job".into(),
+            ..pending.clone()
+        };
         assert!(
-            deliver_assignment(&runtime, lead.clone(), "different job".into(), &run_id)
-                .await
-                .is_err(),
+            conflict.deliver(&runtime).await.is_err(),
             "an assignment key cannot be reused for different content"
         );
-        let member = runtime
-            .mob_handle()
-            .get_member(&lead)
-            .await
-            .unwrap()
-            .unwrap();
-        let session_id = member.bridge_session_id().unwrap().to_string();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let history = runtime
-                    .mob_runtime()
-                    .read_session_history(&session_id, 0, None)
-                    .await
-                    .unwrap();
-                let copies = history
-                    .messages
-                    .iter()
-                    .filter(|message| {
-                        matches!(message, meerkat_core::types::Message::User(input)
-                            if input.text_content().contains(&assignment))
-                    })
-                    .count();
-                if copies > 0 {
-                    assert_eq!(copies, 1);
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("assignment must reach the lead");
+        assert_lead_assignments(&host, &plan, 1).await;
         runtime.mob_handle().retire(lead.clone()).await.unwrap();
         host.materialize_plan_async(&plan).await.unwrap();
         assert!(
-            deliver_assignment(&runtime, lead, assignment, &run_id)
-                .await
-                .is_err(),
+            pending.deliver(&runtime).await.is_err(),
             "a replay for a retired lead cannot count as a new launch"
         );
         registry.shutdown().await.unwrap();
