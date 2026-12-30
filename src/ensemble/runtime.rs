@@ -178,7 +178,7 @@ fn member_identity(repo: &RepoId, member: &str) -> Result<AgentIdentity> {
     Ok(AgentIdentity::parse(&format!("{repo}:{member}"))?)
 }
 
-/// Eager restore can still be waking the same member after the roster is ready.
+/// Core can still be waking the same member after the roster is ready.
 /// Only Core's retryable wake refusal guarantees that this attempt spawned
 /// nothing and left the existing session in place. Keep one startup deadline.
 async fn wake_declared_member<T, F>(
@@ -572,8 +572,10 @@ impl EnsembleRuntime {
                 .await?
                 .require_incremental_session_persistence(true)
                 .roster_provider(roster.clone())
-                // Restore existing sessions before accepting new objectives.
-                .member_restore(MemberRestore::Eager)
+                // Verify retained ticket sessions without starting every idle
+                // member. Core restores members with work. The roster below
+                // also needs live transports before the team is published.
+                .member_restore(MemberRestore::OnDemandVerified)
                 .session_hook(Arc::new(RepositorySessionHook {
                     events: Arc::clone(&events),
                     connections: self
@@ -2082,6 +2084,22 @@ mod tests {
             .unwrap();
             queue.bootstrap_repo_kapellmeister().await.unwrap();
             let runtime = ensemble.repository(&repo).unwrap();
+            if iteration == 1 {
+                // Check before any ticket lookup can wake or recreate a member.
+                // The retained fork must also be present on its original session.
+                let restored: BTreeMap<_, _> = runtime
+                    .mob_handle()
+                    .list_all_members()
+                    .await
+                    .into_iter()
+                    .map(|member| {
+                        let session = member.bridge_session_id().cloned();
+                        (member.agent_identity, session)
+                    })
+                    .collect();
+                assert_eq!(restored, previous);
+                assert!(restored.values().all(Option::is_some));
+            }
             let identity = meerkat_mob::AgentIdentity::from("issue_DEMO-1__issue_5Flead");
             runtime
                 .mob_handle()
