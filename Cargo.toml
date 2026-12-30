@@ -62,22 +62,14 @@ meerkat-providers = { version = "=0.9.40", default-features = false }
 [profile.test]
 debug = 0
 
-# Meta's release profile is not inherited by downstream applications. These
-# cold-path crates contain very large generated functions; optimizing them in
-# LLVM can exhaust memory without improving this I/O-bound service.
+# Native session recovery and member teardown process the saved runtime
+# ledger under fixed lifecycle deadlines. Keep Core, Runtime and Mob on
+# the release optimization level even when the generated schema is large.
 [profile.release]
 opt-level = 1
 
+# Limit compiler memory for the generated schema and the live harness.
 [profile.release.package.meerkat-machine-schema]
-opt-level = 0
-
-[profile.release.package.meerkat-core]
-opt-level = 0
-
-[profile.release.package.meerkat-runtime]
-opt-level = 0
-
-[profile.release.package.meerkat-mob]
 opt-level = 0
 
 [profile.release.package.meerkat-live]
