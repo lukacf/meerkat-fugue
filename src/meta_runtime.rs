@@ -9,6 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::Router;
 use chrono::Utc;
+use futures::FutureExt;
 use meerkat_core::mcp_config::McpServerConfig;
 use meerkat_core::service::{CreateSessionRequest, SessionBuildOptions, SessionError};
 use meerkat_core::types::{HandlingMode, ToolDef};
@@ -2117,7 +2118,11 @@ async fn build_unified_runtime(
         .max_sessions(max_sessions);
     #[cfg(test)]
     let builder = builder.default_llm_client(tests::runtime_test_llm_client());
-    let runtime = Box::pin(builder.build())
+    // Check Send here so every host spawning the orchestrator need not
+    // resolve the full nested Meta bootstrap future again.
+    let runtime = builder
+        .build()
+        .boxed()
         .await
         .map_err(|err| format!("bootstrap Meta runtime: {err}"))?;
     let readiness = async {

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use futures::FutureExt;
 use meerkat_core::service::{CreateSessionRequest, SessionBuildOptions, SessionError};
 use meerkat_core::{AgentToolDispatcher, ContentInput};
 use meerkat_meta::identity_first::{
@@ -614,7 +615,9 @@ impl EnsembleRuntime {
                 builder = builder.default_llm_client(Arc::clone(client));
             }
             let runtime = Arc::new(
-                Box::pin(builder.build())
+                builder
+                    .build()
+                    .boxed()
                     .await
                     .with_context(|| format!("build repository team {id}"))?,
             );
