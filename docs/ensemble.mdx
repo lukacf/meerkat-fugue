@@ -26,6 +26,10 @@ A deployment is a colony of repository mobs. Each mob declares its representativ
 domain specialists and, for a bound issue queue, Kapellmeister as durable Meta
 identities. Core applies the same role wiring to later ticket members and forks.
 Meta verifies the registered roster and reconciles the links on restart.
+Core checks idle ticket sessions with `OnDemandVerified` and restores members
+with pending work. Fugue also wakes the declared repository team and its queue
+coordinator before reporting the team ready. Idle ticket members keep their
+identities and sessions and can wake on their next delivery.
 Only configured representative pairs connect repositories.
 
 For a bounded assignment the representative uses `workgraph_order_offer` with
@@ -38,7 +42,7 @@ alone do not wake a peer. After interruption, inspect pending orders and their
 current versions before repeating a notification. The order stays in WorkGraph
 across restarts. Independent PR reviews still use role-targeted native flows.
 
-For the 0.9.37 build, use fresh state. The
+For the 0.9.40 build, use fresh state. The
 [storage notes](../scripts/distribution/README.md#native-runtime-compatibility)
 explain how to retain older installations.
 

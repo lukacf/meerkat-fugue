@@ -1,7 +1,7 @@
 {
-  "upstream_version": "0.9.37",
+  "upstream_version": "0.9.40",
   "repository": "https://github.com/lukacf/meerkat",
-  "revision": "9edc9f0f942dc95961299896521aa0c0238d87bb",
+  "revision": "c821ad360c0fd338c28b7d093494ff076d763292",
   "mob_schema": 12,
-  "meta_version": "0.9.37"
+  "meta_version": "0.9.40"
 }

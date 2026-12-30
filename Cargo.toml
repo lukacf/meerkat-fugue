@@ -1,6 +1,6 @@
 [package]
 name = "meerkat-fugue"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.97"
 default-run = "meerkat-fugue"
@@ -21,16 +21,16 @@ chrono = { version = "0.4", features = ["clock", "serde"] }
 clap = { version = "4.5", features = ["derive"] }
 futures = "0.3"
 indexmap = { version = "2", features = ["serde"] }
-meerkat-copilot = "=0.9.37"
-meerkat-providers = { version = "=0.9.37", default-features = false }
-meerkat-contracts = "=0.9.37"
-meerkat-core = "=0.9.37"
-meerkat-models = "=0.9.37"
-meerkat-mob = "=0.9.37"
-meerkat-meta = "=0.9.37"
-meerkat-runtime = "=0.9.37"
-meerkat-tools = "=0.9.37"
-meerkat = { version = "=0.9.37", features = ["workgraph"] }
+meerkat-copilot = "=0.9.40"
+meerkat-providers = { version = "=0.9.40", default-features = false }
+meerkat-contracts = "=0.9.40"
+meerkat-core = "=0.9.40"
+meerkat-models = "=0.9.40"
+meerkat-mob = "=0.9.40"
+meerkat-meta = "=0.9.40"
+meerkat-runtime = "=0.9.40"
+meerkat-tools = "=0.9.40"
+meerkat = { version = "=0.9.40", features = ["workgraph"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 schemars = "1.2.1"
@@ -55,29 +55,21 @@ nix = { version = "0.29", features = ["signal", "process"] }
 
 [dev-dependencies]
 jsonschema = { version = "0.26.2", default-features = false }
-meerkat-llm-core = "=0.9.37"
-meerkat-providers = { version = "=0.9.37", default-features = false }
+meerkat-llm-core = "=0.9.40"
+meerkat-providers = { version = "=0.9.40", default-features = false }
 
 # Keep the large generated platform crates inexpensive to link in the offline suite.
 [profile.test]
 debug = 0
 
-# Meta's release profile is not inherited by downstream applications. These
-# cold-path crates contain very large generated functions; optimizing them in
-# LLVM can exhaust memory without improving this I/O-bound service.
+# Native session recovery and member teardown process the saved runtime
+# ledger under fixed lifecycle deadlines. Keep Core, Runtime and Mob on
+# the release optimization level even when the generated schema is large.
 [profile.release]
 opt-level = 1
 
+# Limit compiler memory for the generated schema and the live harness.
 [profile.release.package.meerkat-machine-schema]
-opt-level = 0
-
-[profile.release.package.meerkat-core]
-opt-level = 0
-
-[profile.release.package.meerkat-runtime]
-opt-level = 0
-
-[profile.release.package.meerkat-mob]
 opt-level = 0
 
 [profile.release.package.meerkat-live]

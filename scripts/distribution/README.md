@@ -108,7 +108,7 @@ on the intended gateway before treating a deployment as accepted.
 ## Native runtime compatibility
 
 The [native runtime pin](native-runtime.json) records the official Meerkat Core
-and Meta 0.9.37 release. The [CLI pin](rkat.json) records the SHA-256 checksums
+and Meta 0.9.40 release. The [CLI pin](rkat.json) records the SHA-256 checksums
 from the matching upstream release for the four supported platforms.
 [Cargo.toml](../../Cargo.toml) and [Cargo.lock](../../Cargo.lock) must resolve
 the same release across direct and transitive dependencies.
