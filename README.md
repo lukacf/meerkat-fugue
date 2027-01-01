@@ -92,7 +92,7 @@ operator has access to the instance's repositories and controls. Keep deployment
 configuration, credentials, databases and transcripts outside this public repo.
 See [SECURITY.md](SECURITY.md).
 
-Fugue embeds Meerkat Core and Meta 0.9.40 and bundles the matching rkat CLI.
+Fugue embeds Meerkat Core and Meta 0.9.43 and bundles the matching rkat CLI.
 The [lockfile](Cargo.lock) and [release checksums](scripts/distribution/rkat.json)
 pin the runtime and CLI. Each repository is a native mob in the colony. Meta
 owns durable identities, session recovery, peer routing and memory. Members
@@ -102,8 +102,10 @@ use WorkGraph orders to assign work and record outcomes.
 runtime cannot read the custom schema 13 or resume outstanding observer work.
 Keep the original binary and its complete state together. Use a fresh private
 state directory for this build and a separate checkout for testing.
-See [the storage notes](scripts/distribution/README.md#native-runtime-compatibility).
-Hosted acceptance and migration of old stores remain unqualified.
+For an existing stock 0.9.40 installation, follow the
+[stopped upgrade procedure](docs/operations.mdx#upgrade-and-roll-back).
+Check the [storage notes](scripts/distribution/README.md#native-runtime-compatibility)
+before opening any old store.
 
 ## Documentation
 
