@@ -2,3 +2,6 @@
 # exceed Rust's 2 MiB default at opt-level 0. Production sizes its own runtime.
 [env]
 RUST_MIN_STACK = "8388608"
+# Keep concurrent repository sessions off SQLite's global statistics locks.
+# Match meerkat_sqlite::REQUIRED_LIBSQLITE3_FLAGS in the bundled library.
+LIBSQLITE3_FLAGS = { value = "-DSQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DISABLE_PAGECACHE_OVERFLOW_STATS", force = true }

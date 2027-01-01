@@ -15,6 +15,12 @@ python3 scripts/distribution/package.py --bin-dir "$bin_dir" \
   --target x86_64-unknown-linux-gnu --output /tmp/fugue-dist
 ```
 
+Build from the repository root so Cargo reads [the SQLite flags](../../.cargo/config.toml).
+They match Meerkat's bundled SQLite settings and avoid process-wide locks
+for allocator and page cache statistics across concurrent sessions.
+The `linked_sqlite_uses_the_meerkat_lock_profile` test checks the library
+linked into Fugue. A separate `rkat storage doctor` checks the CLI's build.
+
 The release workflow produces a Linux x64 bundle built on Ubuntu 24.04. Use
 Ubuntu 24.04 or a newer compatible glibc host. macOS and Linux ARM64 may be
 packaged with native builds using the targets recorded in `rkat.json`.

@@ -99,6 +99,18 @@ fn native_runtime_pin() -> NativeRuntimePin {
 }
 
 #[test]
+fn linked_sqlite_uses_the_meerkat_lock_profile() {
+    use meerkat_sqlite::{REQUIRED_LIBSQLITE3_FLAGS, SqliteLockProfile};
+
+    assert_eq!(
+        SqliteLockProfile::compiled(),
+        SqliteLockProfile::REQUIRED,
+        "build Fugue with LIBSQLITE3_FLAGS={REQUIRED_LIBSQLITE3_FLAGS}"
+    );
+    assert_eq!(SqliteLockProfile::effective(), SqliteLockProfile::REQUIRED);
+}
+
+#[test]
 fn locked_native_graph_uses_one_official_release() {
     #[derive(serde::Deserialize)]
     struct Lock {

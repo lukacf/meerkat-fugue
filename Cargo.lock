@@ -2147,6 +2147,7 @@ dependencies = [
  "meerkat-models",
  "meerkat-providers",
  "meerkat-runtime",
+ "meerkat-sqlite",
  "meerkat-tools",
  "minijinja",
  "nix 0.29.0",
