@@ -89,13 +89,25 @@ fn native_runtime_pin() -> NativeRuntimePin {
     let pin: NativeRuntimePin =
         serde_json::from_str(include_str!("../scripts/distribution/native-runtime.json"))
             .expect("valid native runtime pin");
-    assert_eq!(pin.upstream_version, "0.9.40");
-    assert_eq!(pin.meta_version, "0.9.40");
+    assert_eq!(pin.upstream_version, "0.9.43");
+    assert_eq!(pin.meta_version, "0.9.43");
     assert_eq!(pin.mob_schema, 12);
     assert_eq!(pin.repository, "https://github.com/lukacf/meerkat");
     assert_eq!(pin.revision.len(), 40);
     assert!(pin.revision.bytes().all(|byte| byte.is_ascii_hexdigit()));
     pin
+}
+
+#[test]
+fn linked_sqlite_uses_the_meerkat_lock_profile() {
+    use meerkat_sqlite::{REQUIRED_LIBSQLITE3_FLAGS, SqliteLockProfile};
+
+    assert_eq!(
+        SqliteLockProfile::compiled(),
+        SqliteLockProfile::REQUIRED,
+        "build Fugue with LIBSQLITE3_FLAGS={REQUIRED_LIBSQLITE3_FLAGS}"
+    );
+    assert_eq!(SqliteLockProfile::effective(), SqliteLockProfile::REQUIRED);
 }
 
 #[test]
@@ -146,7 +158,7 @@ fn locked_native_graph_uses_one_official_release() {
     let cli: CliPin = serde_json::from_str(include_str!("../scripts/distribution/rkat.json"))
         .expect("valid CLI release pin");
     assert_eq!(
-        cli.version, "0.9.40",
+        cli.version, "0.9.43",
         "bundled CLI must match the native train"
     );
     assert!(

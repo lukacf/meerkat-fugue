@@ -106,12 +106,32 @@ in [the 0.9.3 guide](./upgrading-0.9.3.mdx).
 
 ## Upgrade and roll back
 
-**Moving from the custom 0.9.14 runtime to stock Meerkat 0.9.40 requires
+**Moving from the custom 0.9.14 runtime to stock Meerkat 0.9.43 requires
 fresh state.** The new runtime uses mob schema 12. It cannot resume schema 13
 or the old Fugue delegation flows. Preserve the old executable and its complete
 state together. Never edit the schema number or start both installations
 against the same queue. The older storage migration command cannot convert
 these observer records. See the [runtime compatibility notes](../scripts/distribution/README.md#native-runtime-compatibility).
+
+**Upgrading stock Meerkat 0.9.40 to 0.9.43 requires downtime.** Follow the
+[upstream recovery guide](https://github.com/lukacf/meerkat/blob/bfe54e695e0f4dc4049dc507e7ae4918f4647649/docs/guides/upgrading.mdx#upgrading-to-0943).
+Reconcile pending approvals, deliveries, schedules and external receipts on
+the original host. Record the original jobs, members, sessions and pending
+work. Keep uncertain outcomes pending. Never resubmit work to test recovery.
+Keep explicit-empty delivery manifests disabled.
+
+Stop all readers and writers, including standby processes. Back up the complete
+state, configuration, SQLite sidecars and any external stores. Keep independent
+ledger witnesses outside the snapshot. Rehearse a restore with external effects
+disabled before reopening live data. Compare `rkat storage doctor` reports on
+the selected roots and read back known histories, member sessions and delivery
+receipts. Opening a history can change recovery metadata. Keep older processes
+off the upgraded stores, including during a rollback.
+
+Repository profiles use WorkGraph to share orders and evidence. A read-only
+tool policy can permit authorized WorkGraph reads in 0.9.43. Discovery,
+formation and formation review keep WorkGraph disabled. Review any custom
+profiles that rely on a blanket refusal of ledger reads.
 
 1. Record the running build identity and save the exact release archive,
    manifest/checksum and matching installer version.

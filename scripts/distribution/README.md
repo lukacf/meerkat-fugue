@@ -15,6 +15,12 @@ python3 scripts/distribution/package.py --bin-dir "$bin_dir" \
   --target x86_64-unknown-linux-gnu --output /tmp/fugue-dist
 ```
 
+Build from the repository root so Cargo reads [the SQLite flags](../../.cargo/config.toml).
+They match Meerkat's bundled SQLite settings and avoid process-wide locks
+for allocator and page cache statistics across concurrent sessions.
+The `linked_sqlite_uses_the_meerkat_lock_profile` test checks the library
+linked into Fugue. A separate `rkat storage doctor` checks the CLI's build.
+
 The release workflow produces a Linux x64 bundle built on Ubuntu 24.04. Use
 Ubuntu 24.04 or a newer compatible glibc host. macOS and Linux ARM64 may be
 packaged with native builds using the targets recorded in `rkat.json`.
@@ -108,13 +114,18 @@ on the intended gateway before treating a deployment as accepted.
 ## Native runtime compatibility
 
 The [native runtime pin](native-runtime.json) records the official Meerkat Core
-and Meta 0.9.40 release. The [CLI pin](rkat.json) records the SHA-256 checksums
+and Meta 0.9.43 release. The [CLI pin](rkat.json) records the SHA-256 checksums
 from the matching upstream release for the four supported platforms.
 [Cargo.toml](../../Cargo.toml) and [Cargo.lock](../../Cargo.lock) must resolve
 the same release across direct and transitive dependencies.
 
-Use a fresh private state directory. Stock Meerkat uses mob schema 12. The
-previous custom Fugue runtime used schema 13 and stored additional observer
+For a fresh installation, select a new private state directory. For a stock
+0.9.40 upgrade, [stop all processes and rehearse recovery on a copy](../../docs/operations.mdx#upgrade-and-roll-back).
+Both stock versions use mob schema 12. A history read in 0.9.43 can write
+recovery metadata that older readers cannot use. Keep Core, Meta and the
+CLI together and restore the complete backup if rollback is necessary.
+
+The custom Fugue runtime used schema 13 and stored additional observer
 and terminal notification state. The new runtime refuses those stores and
 legacy delegation flows. Preserve the original complete state and executable.
 Do not rewrite a schema number, delete a database or reuse credentials and
